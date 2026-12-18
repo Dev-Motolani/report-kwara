@@ -5,18 +5,20 @@ the request, not in background tasks, because Vercel may freeze a function once 
 """
 import asyncio
 import logging
+import json
 import os
 from pathlib import Path
+from urllib.parse import quote
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import FastAPI, Form, HTTPException, Query, Request  # noqa: E402
+from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request  # noqa: E402
 from fastapi.responses import FileResponse, PlainTextResponse, Response  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
-from . import channels, db  # noqa: E402
+from . import auth, channels, db  # noqa: E402
 from .kwara import locate  # noqa: E402
 from .triage import triage  # noqa: E402
 
@@ -60,7 +62,7 @@ class TextReport(BaseModel):
     caller: str = ""
 
 
-@app.post("/api/report")
+@app.post("/api/report", dependencies=[Depends(auth.require_staff)])
 async def report(body: TextReport):
     if not body.transcript.strip():
         raise HTTPException(400, "Empty transcript")
@@ -71,20 +73,22 @@ async def report(body: TextReport):
 
 @app.get("/api/config")
 def config():
-    """Public settings for the dashboard. The anon key is safe to expose: RLS only allows reading incidents."""
+    """Public settings for the dashboard. The anon key is designed to be public: RLS limits what it can read."""
     return {
-        "supabase_url": os.getenv("SUPABASE_URL", ""),
-        "supabase_anon_key": os.getenv("SUPABASE_ANON_KEY", ""),
+        "supabase_url": auth.SUPABASE_URL,
+        "supabase_anon_key": auth.SUPABASE_ANON_KEY,
+        "auth_required": auth.AUTH_ENABLED or auth.LOCKED,
+        "config_error": auth.CONFIG_ERROR,
         "storage": "supabase" if db.USE_PG else "sqlite",
     }
 
 
-@app.get("/api/incidents")
+@app.get("/api/incidents", dependencies=[Depends(auth.require_staff)])
 def incidents(all: bool = False):
     return db.list_incidents(include_dismissed=all)
 
 
-@app.get("/api/incidents/{inc_id}")
+@app.get("/api/incidents/{inc_id}", dependencies=[Depends(auth.require_staff)])
 def incident(inc_id: int):
     d = db.get_incident(inc_id)
     if not d:
@@ -92,7 +96,7 @@ def incident(inc_id: int):
     return d
 
 
-@app.post("/api/incidents/{inc_id}/status")
+@app.post("/api/incidents/{inc_id}/status", dependencies=[Depends(auth.require_staff)])
 def update_status(inc_id: int, status: str = Query(pattern="^(OPEN|DISPATCHED|RESOLVED|DISMISSED)$")):
     db.set_status(inc_id, status)
     return db.get_incident(inc_id)
@@ -104,8 +108,11 @@ GREETING = ("Kaabo si Report Kwara. Welcome to Report Kwara. "
 
 
 @app.post("/voice/callback")
-async def voice_callback(isActive: str = Form("1"), callerNumber: str = Form(""), recordingUrl: str = Form("")):
-    """AT calls this when a call arrives, and again with isActive=0 (plus recordingUrl) when it ends."""
+async def voice_callback(isActive: str = Form("1"), callerNumber: str = Form(""), recordingUrl: str = Form(""),
+                         key: str = Query("")):
+    """AT calls this when a call arrives, and again with isActive=0 (plus recordingUrl) when it ends.
+    Configure the AT callback URL as PUBLIC_URL/voice/callback?key=AT_WEBHOOK_SECRET."""
+    auth.verify_at_key(key)
     if isActive == "0":
         # Call is over, nobody is waiting on this response: safe to do the slow work here.
         if recordingUrl:
@@ -119,7 +126,7 @@ async def voice_callback(isActive: str = Form("1"), callerNumber: str = Form("")
         return PlainTextResponse("")
     xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Record finishOnKey="#" maxLength="90" trimSilence="true" playBeep="true" callbackUrl="{PUBLIC_URL}/voice/recorded">
+  <Record finishOnKey="#" maxLength="90" trimSilence="true" playBeep="true" callbackUrl="{PUBLIC_URL}/voice/recorded?key={quote(key)}">
     <Say voice="en-US-Standard-C">{GREETING}</Say>
   </Record>
 </Response>"""
@@ -127,7 +134,8 @@ async def voice_callback(isActive: str = Form("1"), callerNumber: str = Form("")
 
 
 @app.post("/voice/recorded")
-async def voice_recorded():
+async def voice_recorded(key: str = Query("")):
+    auth.verify_at_key(key)
     # Processing happens on the end-of-call notification above, so the caller isn't kept waiting here.
     xml = """<?xml version="1.0" encoding="UTF-8"?>
 <Response><Say>E se. Thank you. Your report has been received and help is being notified.</Say></Response>"""
@@ -145,7 +153,7 @@ def wa_verify(mode: str = Query("", alias="hub.mode"), token: str = Query("", al
 
 @app.post("/whatsapp/webhook")
 async def wa_incoming(request: Request):
-    payload = await request.json()
+    payload = json.loads(await auth.verify_whatsapp(request) or b"{}")
     for entry in payload.get("entry", []):
         for change in entry.get("changes", []):
             for m in change.get("value", {}).get("messages", []):

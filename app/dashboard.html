@@ -18,7 +18,8 @@
   .stat b { color:var(--text); font-size:15px; margin-right:4px; }
   .live { width:8px; height:8px; border-radius:50%; background:var(--ok); display:inline-block; margin-right:6px; animation:pulse 1.5s infinite; }
   @keyframes pulse { 50% { opacity:.3; } }
-  main { flex:1; display:grid; grid-template-columns: 1fr 380px; min-height:0; }
+  main { flex:1; display:grid; grid-template-columns: minmax(0,1fr) 380px; min-height:0; overflow:hidden; }
+  main > * { min-width:0; }
   #map { height:100%; }
   aside { border-left:1px solid var(--line); display:flex; flex-direction:column; min-height:0; background:var(--panel); }
   .sim { padding:12px; border-bottom:1px solid var(--line); }
@@ -40,8 +41,17 @@
   #detail { position:fixed; inset:auto 16px 16px auto; width:min(440px, calc(100vw - 32px)); max-height:70vh; overflow:auto; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; z-index:1000; display:none; box-shadow:0 10px 40px #0008; }
   #detail h3 { margin:0 0 6px; font-size:16px; } #detail .rep { background:var(--bg); border-radius:6px; padding:8px; margin-top:8px; font-size:12px; }
   #detail .muted { color:var(--muted); font-size:12px; }
+  #login { position:fixed; inset:0; background:var(--bg); z-index:3000; display:flex; align-items:center; justify-content:center; padding:16px; }
+  #login[hidden] { display:none; }
+  #login form { width:min(360px, 100%); background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:24px; display:flex; flex-direction:column; gap:12px; }
+  #login h2 { margin:0; } #login h2 span { color:var(--ok); }
+  #login p { margin:0; color:var(--muted); font-size:13px; }
+  #login label { display:flex; flex-direction:column; gap:4px; font-size:13px; color:var(--muted); }
+  #login input { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:9px; font:inherit; }
+  #login button { padding:10px; }
+  #loginErr { color:var(--crit) !important; min-height:1em; }
   #toast { position:fixed; top:64px; left:50%; transform:translateX(-50%); background:var(--crit); color:white; padding:10px 18px; border-radius:8px; font-weight:600; display:none; z-index:2000; }
-  @media (max-width: 800px) { main { grid-template-columns:1fr; grid-template-rows: 45vh 1fr; } aside { border-left:0; } }
+  @media (max-width: 800px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows: 45vh minmax(0,1fr); } aside { border-left:0; } }
 </style>
 </head>
 <body>
@@ -54,7 +64,18 @@
     <div class="stat"><b id="sReports">0</b>calls</div>
     <div class="stat"><b id="sLga">0</b>LGAs</div>
   </div>
+  <span id="who" style="font-size:12px;color:var(--muted);display:none"><span id="whoEmail"></span> · <a href="#" id="signout" style="color:var(--muted)">Sign out</a></span>
 </header>
+<div id="login" hidden>
+  <form id="loginForm">
+    <h2>Report <span>Kwara</span></h2>
+    <p>Staff sign-in for the command centre.</p>
+    <label>Email<input type="email" id="email" required autocomplete="username"></label>
+    <label>Password<input type="password" id="password" required autocomplete="current-password"></label>
+    <button type="submit" id="loginBtn">Sign in</button>
+    <p id="loginErr" role="alert"></p>
+  </form>
+</div>
 <main>
   <div id="map"></div>
   <aside>
@@ -137,7 +158,7 @@ function render(flashId) {
 $('fCat').onchange = $('fStatus').onchange = () => render();
 
 async function showDetail(id) {
-  const d = await fetch(`/api/incidents/${id}`).then(r => r.json());
+  const d = await api(`/api/incidents/${id}`).then(r => r.json());
   map.flyTo([d.lat, d.lng], 12);
   $('detail').style.display = 'block';
   $('detail').innerHTML = `
@@ -151,14 +172,15 @@ async function showDetail(id) {
       <div class="muted">🔊 Reply: ${esc(r.ticket.citizen_reply_audio_script)}</div></div>`).join('')}`;
 }
 async function setStatus(id, s) {
-  const d = await fetch(`/api/incidents/${id}/status?status=${s}`, {method:'POST'}).then(r => r.json());
+  const d = await api(`/api/incidents/${id}/status?status=${s}`, {method:'POST'}).then(r => r.json());
   delete d.reports; upsert(d, false);
   if (s === 'DISMISSED') $('detail').style.display = 'none'; else showDetail(id);
 }
 
 async function submit(text, caller='') {
-  const r = await fetch('/api/report', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({transcript:text, channel:'web-demo', caller})});
-  if (!r.ok) { alert('Error: ' + await r.text()); return; }
+  let r;
+  try { r = await api('/api/report', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({transcript:text, channel:'web-demo', caller})}); }
+  catch (e) { if (!/unauthorized|forbidden/.test(e.message)) alert('Error: ' + e.message); return; }
   const d = await r.json(); upsert(d.incident, d.is_new);
 }
 $('send').onclick = async () => { const t = $('tx').value.trim(); if (!t) return; $('send').disabled = true; await submit(t); $('send').disabled = false; $('tx').value=''; };
@@ -173,29 +195,88 @@ $('burst').onclick = async () => {
   $('burst').disabled = false;
 };
 
-// Live updates: Supabase Realtime when configured, otherwise polling.
-let loaded = false;
+// ---------- Auth (Supabase) ----------
+let sb = null, started = false, loaded = false;
+const timers = [];
+
+// Every API call carries the staff member's Supabase access token.
+async function api(path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (sb) {
+    const { data } = await sb.auth.getSession();
+    if (data.session) headers.Authorization = 'Bearer ' + data.session.access_token;
+  }
+  const r = await fetch(path, { ...opts, headers });
+  if (r.status === 401) { showLogin('Your session has ended. Sign in again.'); throw new Error('unauthorized'); }
+  if (r.status === 403) { showLogin('This account is not on the staff list. Ask an admin to add you.'); throw new Error('forbidden'); }
+  if (!r.ok) throw new Error(await r.text());
+  return r;
+}
+
+function showLogin(msg = '') {
+  stop();
+  $('login').hidden = false; $('loginErr').textContent = msg; $('who').style.display = 'none';
+}
+
+$('loginForm').onsubmit = async e => {
+  e.preventDefault();
+  $('loginBtn').disabled = true; $('loginErr').textContent = '';
+  const { error } = await sb.auth.signInWithPassword({ email: $('email').value, password: $('password').value });
+  $('loginBtn').disabled = false;
+  if (error) { $('loginErr').textContent = error.message; return; }
+  $('password').value = '';
+  start();
+};
+$('signout').onclick = async e => { e.preventDefault(); if (sb) await sb.auth.signOut(); showLogin(); };
+
+function loadScript(src) {
+  return new Promise((ok, fail) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = fail; document.head.appendChild(s); });
+}
+
+// ---------- Live updates: Supabase Realtime when configured, otherwise polling ----------
 async function refresh() {
-  const list = await fetch('/api/incidents').then(r => r.json());
+  const list = await api('/api/incidents').then(r => r.json());
   list.forEach(i => upsert(i, loaded && !incidents.has(i.id)));
   loaded = true; render();
 }
+
+async function start() {
+  if (started) return;
+  try { await refresh(); } catch { return; }  // 401/403 already showed the login screen
+  started = true;
+  $('login').hidden = true;
+  if (sb) {
+    const { data } = await sb.auth.getSession();
+    $('whoEmail').textContent = data.session?.user?.email || ''; $('who').style.display = '';
+    // RLS lets only signed-in staff receive these changes.
+    sb.channel('incidents').on('postgres_changes', { event: '*', schema: 'public', table: 'incidents' },
+      p => { if (p.new && p.new.id) upsert(normalize(p.new), p.eventType === 'INSERT'); }).subscribe();
+    timers.push(setInterval(() => refresh().catch(() => {}), 60000)); // safety net
+  } else {
+    timers.push(setInterval(() => refresh().catch(() => {}), 4000));
+  }
+}
+
+function stop() {
+  started = false;
+  timers.splice(0).forEach(clearInterval);
+  if (sb) sb.removeAllChannels();
+}
+
 (async () => {
-  await refresh();
   const cfg = await fetch('/api/config').then(r => r.json()).catch(() => ({}));
   if (cfg.supabase_url && cfg.supabase_anon_key) {
-    const s = document.createElement('script');
-    s.src = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js';
-    s.onload = () => {
-      const sb = supabase.createClient(cfg.supabase_url, cfg.supabase_anon_key);
-      sb.channel('incidents').on('postgres_changes', { event: '*', schema: 'public', table: 'incidents' },
-        p => { if (p.new && p.new.id) upsert(normalize(p.new), p.eventType === 'INSERT'); }).subscribe();
-    };
-    s.onerror = () => setInterval(refresh, 4000);
-    document.head.appendChild(s);
-    setInterval(refresh, 60000); // safety net
+    try {
+      await loadScript('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js');
+    } catch { showLogin('Could not load the sign-in library. Check your connection and reload.'); return; }
+    sb = supabase.createClient(cfg.supabase_url, cfg.supabase_anon_key);
+    const { data } = await sb.auth.getSession();
+    if (data.session) start(); else showLogin();
+  } else if (cfg.auth_required) {
+    showLogin(cfg.config_error || 'Sign-in is not configured on the server (SUPABASE_URL / SUPABASE_ANON_KEY).');
+    $('loginBtn').disabled = true;
   } else {
-    setInterval(refresh, 4000);
+    start(); // local demo mode, no auth
   }
 })();
 // Realtime rows carry ISO timestamps; the API returns epoch seconds.

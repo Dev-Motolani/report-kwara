@@ -34,14 +34,31 @@ Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy fo
 2. **Vercel**: on vercel.com, choose **Add New → Project**, import this GitHub repo, add the variables from `.env` under **Environment Variables**, then deploy. Each push to `main` redeploys. The entrypoint is `index:app`, set in `pyproject.toml`.
 3. Set `PUBLIC_URL` to the Vercel URL. Use it for the Africa's Talking and WhatsApp webhooks below.
 
+## Staff accounts and security
+
+- **Dashboard and API** need a signed-in Supabase Auth user who is listed in the `staff` table. This applies to viewing incidents, changing status and submitting test reports.
+  1. In Supabase, go to **Authentication → Providers → Email** and turn **off** "Allow new users to sign up".
+  2. Under **Authentication → Users → Add user**, create each officer with an email and password.
+  3. In the SQL Editor, add them to the staff list:
+     ```sql
+     insert into public.staff (user_id) select id from auth.users where email = 'officer@example.com';
+     ```
+- **Row-level security**: in the browser, only staff can read incidents, which also covers Realtime. Nobody can read reports, which hold caller phone numbers, or the staff table directly.
+- **WhatsApp webhook**: the `X-Hub-Signature-256` signature is checked with `WHATSAPP_APP_SECRET`.
+- **Africa's Talking**: it doesn't sign requests, so its callback URL carries a secret: `PUBLIC_URL/voice/callback?key=<AT_WEBHOOK_SECRET>`.
+- **Fails closed**: on Vercel, a missing Supabase key or webhook secret returns 503 instead of leaving the app open. If `SUPABASE_ANON_KEY` holds a secret key, the app refuses to send it to browsers and locks the API.
+- Locally, with no Supabase config, auth is off so the offline demo still works.
+
 ## Connect real phones (hackathon setup)
 
 1. Use the Vercel URL. For local testing, run `ngrok http 8000` and set `PUBLIC_URL` to the ngrok URL.
-2. **Africa's Talking**: get a voice number and set its callback URL to `PUBLIC_URL/voice/callback`. Add `AT_USERNAME`, `AT_API_KEY` and the responder numbers.
-3. **WhatsApp Cloud API**: set the webhook to `PUBLIC_URL/whatsapp/webhook` with verify token `WHATSAPP_VERIFY_TOKEN`, and subscribe to `messages`.
+2. **Africa's Talking**: get a voice number and set its callback URL to `PUBLIC_URL/voice/callback?key=<AT_WEBHOOK_SECRET>`. Add `AT_USERNAME`, `AT_API_KEY` and the responder numbers.
+3. **WhatsApp Cloud API**: set the webhook to `PUBLIC_URL/whatsapp/webhook` with verify token `WHATSAPP_VERIFY_TOKEN`, subscribe to `messages`, and set `WHATSAPP_APP_SECRET`.
 4. **Whisper**: set `OPENAI_API_KEY` so voice recordings get transcribed.
 
 ## API
+
+All `/api/*` routes except `/api/config` need `Authorization: Bearer <Supabase access token>` from a staff user.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -49,7 +66,7 @@ Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy fo
 | GET | `/api/incidents` | List active incidents |
 | GET | `/api/incidents/{id}` | Incident with all of its merged reports |
 | POST | `/api/incidents/{id}/status?status=DISPATCHED` | OPEN, DISPATCHED, RESOLVED or DISMISSED |
-| GET | `/api/config` | Public Supabase URL and anon key for the dashboard's Realtime connection |
+| GET | `/api/config` | Public Supabase URL and anon key for sign-in and Realtime (no auth) |
 
 ## Files
 
@@ -58,6 +75,7 @@ Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy fo
 - `supabase/schema.sql`: tables, PostGIS index, row-level security and Realtime
 - `index.py` + `pyproject.toml`: Vercel entrypoint and dependencies
 - `app/channels.py`: Whisper, Africa's Talking SMS, WhatsApp
+- `app/auth.py`: staff sign-in checks and webhook verification
 - `app/kwara.py`: the 16 LGAs and landmark coordinates
 - `app/dashboard.html`: command dashboard
 
@@ -65,4 +83,4 @@ Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy fo
 
 - Ignore repeated WhatsApp webhook deliveries by tracking message IDs.
 - Use YarnGPT or pre-recorded native audio for spoken replies in Yoruba, Nupe and Hausa.
-- Add dashboard login for Ministry and agency staff.
+- Add roles so agencies see only their own incidents (the `staff.role` column is ready for it).

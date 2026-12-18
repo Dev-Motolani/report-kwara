@@ -177,3 +177,11 @@ def set_status(inc_id: int, status: str):
     now = "now()" if USE_PG else str(time.time())
     with conn() as c:
         c.execute(_q(f"UPDATE incidents SET status=%s, updated_at={now} WHERE id=%s"), (status, inc_id))
+
+
+def is_staff(user_id: str) -> bool:
+    """Staff allowlist lives in Postgres. In local SQLite mode every signed-in user counts as staff."""
+    if not USE_PG:
+        return True
+    with conn() as c:
+        return c.execute("SELECT 1 FROM staff WHERE user_id = %s", (user_id,)).fetchone() is not None

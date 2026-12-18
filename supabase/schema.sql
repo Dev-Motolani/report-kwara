@@ -34,12 +34,29 @@ create table if not exists public.reports (
 );
 create index if not exists reports_incident_idx on public.reports (incident_id);
 
+-- Staff allowlist: only these Supabase Auth users may use the dashboard and API.
+-- Add someone (after creating their user under Authentication > Users):
+--   insert into public.staff (user_id) select id from auth.users where email = 'officer@example.com';
+create table if not exists public.staff (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  role text not null default 'dispatcher',
+  created_at timestamptz not null default now()
+);
+
+create or replace function public.is_staff() returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.staff where user_id = auth.uid());
+$$;
+
 -- Row Level Security: the backend connects as the postgres role (bypasses RLS).
--- The public dashboard (anon key) may only READ incidents. Reports hold caller numbers: no anon access.
+-- In the browser only signed-in staff can read incidents (needed for Realtime). Nobody reads reports or staff
+-- directly; they hold caller phone numbers and go through the API instead.
 alter table public.incidents enable row level security;
 alter table public.reports enable row level security;
+alter table public.staff enable row level security;
 drop policy if exists "anon can read incidents" on public.incidents;
-create policy "anon can read incidents" on public.incidents for select to anon, authenticated using (true);
+drop policy if exists "staff can read incidents" on public.incidents;
+create policy "staff can read incidents" on public.incidents for select to authenticated using (public.is_staff());
 
 -- Live map updates
 do $$ begin
