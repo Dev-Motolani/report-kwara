@@ -112,7 +112,8 @@ def _get_client() -> genai.Client | None:
     global _client
     key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     if _client is None and key:
-        _client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=45_000))
+        # v1beta: the SDK now defaults to v1, which rejects speech output (speechConfig) used by voice.py
+        _client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=45_000, api_version="v1beta"))
     return _client
 
 
@@ -122,17 +123,22 @@ def _generate(contents: list, schema: type[BaseModel], departments: list[dict], 
     client = _get_client()
     if not client or not departments:
         return None
-    config = types.GenerateContentConfig(
-        system_instruction=_system_prompt(departments),
-        response_mime_type="application/json",
-        response_schema=schema,
-        temperature=0.2,
-        # live calls must answer Twilio within 15 s, so in-call requests get a hard deadline
-        http_options=types.HttpOptions(timeout=timeout_ms) if timeout_ms else None,
-    )
+    def config_for(model: str) -> types.GenerateContentConfig:
+        return types.GenerateContentConfig(
+            system_instruction=_system_prompt(departments),
+            response_mime_type="application/json",
+            response_schema=schema,
+            temperature=0.2,
+            # Routing is a classification task; long "thinking" only adds seconds a caller spends waiting
+            # (measured: ~12 s with default thinking). Gemini 3+ takes thinking_level, 2.5 takes a budget.
+            thinking_config=(types.ThinkingConfig(thinking_budget=0) if model.startswith("gemini-2")
+                             else types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)),
+            # live calls must answer Twilio within 15 s, so in-call requests get a hard deadline
+            http_options=types.HttpOptions(timeout=timeout_ms) if timeout_ms else None,
+        )
     for model in ([_working_model] if _working_model else MODELS):
         try:
-            resp = client.models.generate_content(model=model, contents=contents, config=config)
+            resp = client.models.generate_content(model=model, contents=contents, config=config_for(model))
             _working_model = model
             if not resp.text:
                 reason = resp.candidates[0].finish_reason if resp.candidates else "no candidates"

@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import wave
+from pathlib import Path
 
 from google.genai import errors as genai_errors
 from google.genai import types
@@ -84,11 +85,15 @@ def tts(text: str, style: str = REPLY_STYLE, timeout_ms: int | None = None) -> b
     return None
 
 
+GREETING_FILE = Path(__file__).parent / "static" / "greeting.wav"
+
+
 def greeting_audio() -> bytes | None:
-    """The greeting rarely changes, so it is generated once per server instance."""
+    """The greeting is pre-recorded with Gemini (app/static/greeting.wav, 8 kHz): generating it live takes ~13 s,
+    which a caller would spend in silence. If the file is missing it is generated once per server instance."""
     global _greeting_cache
     if _greeting_cache is None:
-        _greeting_cache = tts(GREETING, GREETING_STYLE, timeout_ms=11_000)
+        _greeting_cache = GREETING_FILE.read_bytes() if GREETING_FILE.exists() else tts(GREETING, GREETING_STYLE, timeout_ms=11_000)
     return _greeting_cache
 
 
