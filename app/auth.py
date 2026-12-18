@@ -35,19 +35,27 @@ def _is_secret_key(key: str) -> bool:
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "")
 ON_VERCEL = bool(os.getenv("VERCEL"))
-CONFIG_ERROR = ""
+_errors: list[str] = []
 
-# This key is sent to every browser, so a secret key here would hand out full database access.
+# Both values are sent to every browser, so anything that isn't the public URL and public key is withheld.
+if SUPABASE_URL and not SUPABASE_URL.startswith("https://"):
+    SUPABASE_URL = ""
+    _errors.append("SUPABASE_URL must be the project URL (https://<ref>.supabase.co); "
+                   "it currently holds something else, possibly a key in the wrong field.")
 if _is_secret_key(SUPABASE_ANON_KEY):
     SUPABASE_ANON_KEY = ""
-    CONFIG_ERROR = ("SUPABASE_ANON_KEY holds a SECRET key. Use the publishable (anon) key instead, "
-                    "and rotate the secret key in Supabase if it was ever deployed.")
-    log.error(CONFIG_ERROR)
-elif bool(SUPABASE_URL) != bool(SUPABASE_ANON_KEY):
-    CONFIG_ERROR = "Set both SUPABASE_URL and SUPABASE_ANON_KEY."
-    log.error(CONFIG_ERROR)
+    _errors.append("SUPABASE_ANON_KEY holds a SECRET key: use the publishable (anon) key, "
+                   "and rotate the secret key in Supabase if it was ever deployed.")
+if not _errors and bool(SUPABASE_URL) != bool(SUPABASE_ANON_KEY):
+    _errors.append("Set both SUPABASE_URL and SUPABASE_ANON_KEY.")
+if db.CONFIG_ERROR:
+    _errors.append(db.CONFIG_ERROR)
 
-AUTH_ENABLED = bool(SUPABASE_URL and SUPABASE_ANON_KEY)
+CONFIG_ERROR = " ".join(_errors)
+for e in _errors:
+    log.error(e)
+
+AUTH_ENABLED = bool(SUPABASE_URL and SUPABASE_ANON_KEY) and not CONFIG_ERROR
 # Fail closed when Supabase is half-configured or misconfigured, and always on Vercel without auth.
 LOCKED = bool(CONFIG_ERROR) or (ON_VERCEL and not AUTH_ENABLED)
 

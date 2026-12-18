@@ -12,8 +12,13 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-DATABASE_URL = os.getenv("DATABASE_URL", "")
-USE_PG = DATABASE_URL.startswith("postgres")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+USE_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+# A non-postgres value (e.g. the https project URL pasted into the wrong field) must not silently fall back
+# to SQLite: on Vercel that file is wiped between requests and reports would be lost.
+CONFIG_ERROR = "" if (USE_PG or not DATABASE_URL) else (
+    "DATABASE_URL must be the postgres connection string (Supabase > Connect > Transaction pooler, "
+    "starts with postgresql://), not the project URL or a key.")
 DB_PATH = Path(__file__).resolve().parent.parent / "report_kwara.db"
 DEDUP_RADIUS_M = 500
 DEDUP_WINDOW_S = 2 * 3600
@@ -29,6 +34,8 @@ if USE_PG:
 
 @contextmanager
 def conn():
+    if CONFIG_ERROR:
+        raise RuntimeError(CONFIG_ERROR)
     if USE_PG:
         # prepare_threshold=None: required for Supabase's transaction pooler (port 6543)
         with psycopg.connect(DATABASE_URL, row_factory=dict_row, prepare_threshold=None, connect_timeout=10) as c:
@@ -59,7 +66,7 @@ def _row(r) -> dict:
 
 def init():
     """Create SQLite tables locally. Postgres schema is applied from supabase/schema.sql."""
-    if USE_PG:
+    if USE_PG or CONFIG_ERROR:
         return
     with conn() as c:
         c.executescript("""
