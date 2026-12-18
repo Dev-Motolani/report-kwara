@@ -1,0 +1,17 @@
+[project]
+name = "report-kwara"
+version = "0.1.0"
+requires-python = ">=3.12"
+# Keep in sync with requirements.txt (used for local installs)
+dependencies = [
+  "anthropic>=0.70",
+  "fastapi",
+  "uvicorn[standard]",
+  "python-multipart",
+  "httpx",
+  "python-dotenv",
+  "psycopg[binary]>=3.2",
+]
+
+[tool.vercel]
+entrypoint = "index:app"

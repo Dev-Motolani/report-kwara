@@ -31,7 +31,7 @@ Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy fo
    ```bash
    set -a; . ./.env; set +a; psql "$DATABASE_URL" -f supabase/schema.sql
    ```
-2. **Vercel**: `vercel link`, add every variable from `.env` with `vercel env add NAME production`, then `vercel --prod`. `index.py` is the FastAPI entrypoint, and `public/` is served from the CDN.
+2. **Vercel**: on vercel.com, choose **Add New → Project**, import this GitHub repo, add the variables from `.env` under **Environment Variables**, then deploy. Each push to `main` redeploys. The entrypoint is `index:app`, set in `pyproject.toml`.
 3. Set `PUBLIC_URL` to the Vercel URL. Use it for the Africa's Talking and WhatsApp webhooks below.
 
 ## Connect real phones (hackathon setup)
@@ -56,10 +56,10 @@ Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy fo
 - `app/triage.py`: Claude system prompt, structured output schema, offline fallback
 - `app/db.py`: storage (Supabase/PostGIS or SQLite), deduplication and trust scoring
 - `supabase/schema.sql`: tables, PostGIS index, row-level security and Realtime
-- `index.py`: Vercel entrypoint
+- `index.py` + `pyproject.toml`: Vercel entrypoint and dependencies
 - `app/channels.py`: Whisper, Africa's Talking SMS, WhatsApp
 - `app/kwara.py`: the 16 LGAs and landmark coordinates
-- `public/index.html`: command dashboard
+- `app/dashboard.html`: command dashboard
 
 ## Production next steps
 

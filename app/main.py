@@ -23,7 +23,7 @@ from .triage import triage  # noqa: E402
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("report_kwara")
 
-PUBLIC = Path(__file__).resolve().parent.parent / "public"
+DASHBOARD = Path(__file__).resolve().parent / "dashboard.html"
 PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8000").rstrip("/")
 
 app = FastAPI(title="Report Kwara")
@@ -170,7 +170,7 @@ async def _process_wa(m: dict):
         log.exception("WhatsApp processing failed")
 
 
-# ---------- dashboard (on Vercel, public/ is served by the CDN instead) ----------
+# ---------- dashboard ----------
 @app.get("/")
 def index():
-    return FileResponse(PUBLIC / "index.html")
+    return FileResponse(DASHBOARD)
