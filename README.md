@@ -1,6 +1,6 @@
 # Report Kwara
 
-A voice-first emergency and civic reporting system for Kwara State. A caller speaks in any language. Claude triages the report, nearby duplicate reports merge into one incident, the right agency gets an SMS, and the incident appears on a live map.
+One public phone line for all of Kwara State. A citizen calls or sends a WhatsApp message in their own language. The AI works out what happened and where, then routes it to **every department that must act**, each with its own severity and instructions. Each ministry or agency signs in and sees **only** its own incidents. The State Command Centre oversees everything.
 
 ```
 Feature phone ──► Africa's Talking Voice ──► /voice/callback (records the call)
@@ -9,8 +9,10 @@ WhatsApp voice/text ──► /whatsapp/webhook             │
                               Whisper speech-to-text ──► Claude triage (JSON ticket)
                                                        ▼
              500 m / 2 h dedup + trust scoring (Supabase Postgres + PostGIS)
-                                       ▼                          ▼
-                Africa's Talking SMS to responders    Supabase Realtime ──► live Leaflet dashboard
+                                       ▼
+          AI routes to departments (e.g. FRSC + Health)  ──►  each department's dashboard (Supabase Realtime)
+                                                          ──►  State Command Centre sees all, re-routes
+                Caller gets an SMS / WhatsApp confirmation
 ```
 
 ## Run it
@@ -34,25 +36,44 @@ Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy fo
 2. **Vercel**: on vercel.com, choose **Add New → Project**, import this GitHub repo, add the variables from `.env` under **Environment Variables**, then deploy. Each push to `main` redeploys. The entrypoint is `index:app`, set in `pyproject.toml`.
 3. Set `PUBLIC_URL` to the Vercel URL. Use it for the Africa's Talking and WhatsApp webhooks below.
 
-## Staff accounts and security
+## Departments and roles
 
-- **Dashboard and API** need a signed-in Supabase Auth user who is listed in the `staff` table. This applies to viewing incidents, changing status and submitting test reports.
-  1. In Supabase, go to **Authentication → Providers → Email** and turn **off** "Allow new users to sign up".
-  2. Under **Authentication → Users → Add user**, create each officer with an email and password.
-  3. In the SQL Editor, add them to the staff list:
-     ```sql
-     insert into public.staff (user_id) select id from auth.users where email = 'officer@example.com';
-     ```
-- **Row-level security**: in the browser, only staff can read incidents, which also covers Realtime. Nobody can read reports, which hold caller phone numbers, or the staff table directly.
+- **Departments**: 13 are seeded on first start: police, community security, FRSC, fire, emergency health, PHC, SEMA, water, works, power, communications, education and environment. Each has a "handles" description, and the AI routes using those descriptions. To **onboard a ministry**, a command centre user opens **Departments → Onboard a department**. The AI routes to it from the next report onward, with no code change.
+- **Routing**: one report can go to several departments, for example a crash with injuries goes to FRSC and Emergency Health. Each assignment has its own severity, instructions and status: New → Acknowledged → In progress → Resolved, or **Not ours**. The incident closes when every department is done. If every department rejects it, it shows as **Needs routing** for the command centre.
+- **Who sees what**:
+
+  | Role | Sees | Can do |
+  |---|---|---|
+  | `agent` (one department) | Only incidents assigned to its department; for co-assigned departments, only their name and status | Update its own assignment and add notes |
+  | `admin` (State Command Centre) | Everything | Log reports, route or re-route, dismiss, onboard departments |
+
+  This is enforced twice: in the API, and in database row-level security, which also covers Realtime.
+
+### Adding staff
+1. In Supabase, go to **Authentication → Providers → Email** and turn **off** "Allow new users to sign up".
+2. Under **Authentication → Users → Add user**, create the person's account.
+3. In the SQL Editor, link them to a department:
+   ```sql
+   -- a department officer (department ids are listed under Departments in the dashboard)
+   insert into public.staff (user_id, role, department_id, email)
+   select id, 'agent', 'frsc', email from auth.users where email = 'officer@frsc.example';
+
+   -- a State Command Centre user
+   insert into public.staff (user_id, role, email)
+   select id, 'admin', email from auth.users where email = 'you@example.com';
+   ```
+
+### Security
+- Reports hold caller phone numbers. Only the departments assigned to an incident, and the command centre, can see them, and only through the API.
 - **WhatsApp webhook**: the `X-Hub-Signature-256` signature is checked with `WHATSAPP_APP_SECRET`.
 - **Africa's Talking**: it doesn't sign requests, so its callback URL carries a secret: `PUBLIC_URL/voice/callback?key=<AT_WEBHOOK_SECRET>`.
-- **Fails closed**: on Vercel, a missing Supabase key or webhook secret returns 503 instead of leaving the app open. If `SUPABASE_ANON_KEY` holds a secret key, the app refuses to send it to browsers and locks the API.
-- Locally, with no Supabase config, auth is off so the offline demo still works.
+- **Fails closed**: on Vercel, missing or misplaced Supabase settings or webhook secrets return 503 instead of leaving the app open. A secret key is never sent to browsers.
+- Locally, with no Supabase settings, you are the command centre with no sign-in, which is handy for offline demos.
 
 ## Connect real phones (hackathon setup)
 
 1. Use the Vercel URL. For local testing, run `ngrok http 8000` and set `PUBLIC_URL` to the ngrok URL.
-2. **Africa's Talking**: get a voice number and set its callback URL to `PUBLIC_URL/voice/callback?key=<AT_WEBHOOK_SECRET>`. Add `AT_USERNAME`, `AT_API_KEY` and the responder numbers.
+2. **Africa's Talking**: get a voice number and set its callback URL to `PUBLIC_URL/voice/callback?key=<AT_WEBHOOK_SECRET>`. Add `AT_USERNAME`, `AT_API_KEY` and `AT_WEBHOOK_SECRET`. This one number is the only line citizens need.
 3. **WhatsApp Cloud API**: set the webhook to `PUBLIC_URL/whatsapp/webhook` with verify token `WHATSAPP_VERIFY_TOKEN`, subscribe to `messages`, and set `WHATSAPP_APP_SECRET`.
 4. **Whisper**: set `OPENAI_API_KEY` so voice recordings get transcribed.
 
@@ -62,19 +83,23 @@ All `/api/*` routes except `/api/config` need `Authorization: Bearer <Supabase a
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/api/report` | `{"transcript": "...", "caller": "+234..."}`: run the full pipeline |
-| GET | `/api/incidents` | List active incidents |
-| GET | `/api/incidents/{id}` | Incident with all of its merged reports |
-| POST | `/api/incidents/{id}/status?status=DISPATCHED` | OPEN, DISPATCHED, RESOLVED or DISMISSED |
+| GET | `/api/me` | Your role and department |
+| POST | `/api/report` | Command centre: `{"transcript": "...", "caller": "+234..."}` runs the full pipeline |
+| GET | `/api/departments` / POST `/api/departments` | List departments / onboard one (command centre) |
+| GET | `/api/incidents` | Your department's incidents; everything for the command centre (`?department=` filter) |
+| GET | `/api/incidents/{id}` | Incident, its departments and every merged call |
+| POST | `/api/assignments/{id}/status` | `{"status": "ACKNOWLEDGED", "note": "..."}`: a department updates its own part |
+| POST | `/api/incidents/{id}/assign` | Command centre: route to another department |
+| POST | `/api/incidents/{id}/status?status=DISMISSED` | Command centre: OPEN, RESOLVED or DISMISSED for the whole incident |
 | GET | `/api/config` | Public Supabase URL and anon key for sign-in and Realtime (no auth) |
 
 ## Files
 
-- `app/triage.py`: Claude system prompt, structured output schema, offline fallback
-- `app/db.py`: storage (Supabase/PostGIS or SQLite), deduplication and trust scoring
-- `supabase/schema.sql`: tables, PostGIS index, row-level security and Realtime
+- `app/triage.py`: Claude prompt and multi-department routing (only existing departments are allowed), offline fallback
+- `app/db.py`: incidents, department assignments, staff, seeded departments, deduplication (Supabase/PostGIS or SQLite)
+- `supabase/schema.sql`: tables, department-scoped row-level security and Realtime
 - `index.py` + `pyproject.toml`: Vercel entrypoint and dependencies
-- `app/channels.py`: Whisper, Africa's Talking SMS, WhatsApp
+- `app/channels.py`: Whisper, Africa's Talking SMS (caller confirmations), WhatsApp
 - `app/auth.py`: staff sign-in checks and webhook verification
 - `app/kwara.py`: the 16 LGAs and landmark coordinates
 - `app/dashboard.html`: command dashboard
@@ -83,4 +108,5 @@ All `/api/*` routes except `/api/config` need `Authorization: Bearer <Supabase a
 
 - Ignore repeated WhatsApp webhook deliveries by tracking message IDs.
 - Use YarnGPT or pre-recorded native audio for spoken replies in Yoruba, Nupe and Hausa.
-- Add roles so agencies see only their own incidents (the `staff.role` column is ready for it).
+- Let callers hold a back-and-forth voice conversation (follow-up questions in their language) instead of one recording.
+- Optional per-department alerts (push, SMS or email) when a CRITICAL assignment arrives and isn't acknowledged within N minutes.

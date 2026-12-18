@@ -1,9 +1,11 @@
-"""Storage with 500 m / 2 h deduplication.
+"""Storage: incidents, the departments assigned to them, and staff scoping. 500 m / 2 h deduplication.
 
 DATABASE_URL set   -> Supabase Postgres + PostGIS (ST_DWithin), used in production / on Vercel.
-DATABASE_URL unset -> local SQLite file with a haversine check, for offline demos.
+DATABASE_URL unset -> local SQLite file with a haversine check, for offline demos and tests.
+The same SQL runs on both: %s placeholders become ? and SQLite gets a now() function.
 """
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -12,6 +14,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+log = logging.getLogger("db")
+
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 USE_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
 # A non-postgres value (e.g. the https project URL pasted into the wrong field) must not silently fall back
@@ -19,13 +23,53 @@ USE_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
 CONFIG_ERROR = "" if (USE_PG or not DATABASE_URL) else (
     "DATABASE_URL must be the postgres connection string (Supabase > Connect > Transaction pooler, "
     "starts with postgresql://), not the project URL or a key.")
-DB_PATH = Path(__file__).resolve().parent.parent / "report_kwara.db"
+DB_PATH = Path(os.getenv("SQLITE_PATH", Path(__file__).resolve().parent.parent / "report_kwara.db"))
 DEDUP_RADIUS_M = 500
 DEDUP_WINDOW_S = 2 * 3600
-URGENCY_RANK = {"LOW": 0, "MODERATE": 1, "HIGH": 2, "CRITICAL": 3}
+SEVERITY_RANK = {"LOW": 0, "MODERATE": 1, "HIGH": 2, "CRITICAL": 3}
+ASSIGNMENT_STATUSES = ("NEW", "ACKNOWLEDGED", "IN_PROGRESS", "RESOLVED", "REJECTED")
+ACTIVE_ASSIGNMENT = ("NEW", "ACKNOWLEDGED", "IN_PROGRESS")
 
-INCIDENT_COLS = ("id, created_at, updated_at, category, urgency, lga, landmark, summary, agency, "
+INCIDENT_COLS = ("id, created_at, updated_at, category, urgency, lga, landmark, summary, "
                  "lat, lng, report_count, trust_score, status, needs_verification")
+ASSIGNMENT_COLS = ("a.id, a.incident_id, a.department_id, d.name AS department_name, a.severity, "
+                   "a.action_required, a.reason, a.status, a.note, a.created_at, a.updated_at")
+
+# Seeded on first start when the departments table is empty. Admins add more through the API.
+# "handles" is what the AI reads to decide where a report goes, so keep it specific.
+DEFAULT_DEPARTMENTS = [
+    ("police", "Nigeria Police Force, Kwara State Command",
+     "Crime in progress, robbery, kidnapping, armed attacks, gunshots, communal clashes, riots, "
+     "assault, scene security at serious crashes or fires."),
+    ("community_security", "Kwara State Community Security (Vigilante & Forest Guards)",
+     "Rural and forest-area security: bandits, kidnappers in bush or farm areas, cattle rustling, "
+     "farmer-herder clashes, suspicious armed groups near villages."),
+    ("frsc", "Federal Road Safety Corps, Kwara Sector Command",
+     "Road crashes, vehicles overturned or trapped, highway obstructions, crash rescue and traffic control."),
+    ("fire", "Kwara State Fire Service",
+     "Fires in homes, markets, vehicles, bush or tankers; gas leaks; people trapped in buildings or wreckage."),
+    ("health_emergency", "Kwara State Ministry of Health (Ambulance & Hospitals)",
+     "Injured or critically ill people needing an ambulance or hospital: crash victims, burns, gunshot wounds, "
+     "obstetric emergencies, unconscious persons, mass-casualty events, suspected disease outbreaks."),
+    ("phc", "Kwara State Primary Health Care Development Agency (KWSPHCDA)",
+     "Problems at Primary Health Care centres: no staff, no drugs or vaccines, closed or damaged PHC, "
+     "community health concerns needing follow-up."),
+    ("sema", "Kwara State Emergency Management Agency (SEMA)",
+     "Floods, windstorms, building collapse, erosion disasters, displaced families, relief materials."),
+    ("water", "Kwara State Ministry of Water Resources",
+     "Broken boreholes, water scarcity, burst pipes, contaminated water sources."),
+    ("works", "Kwara State Ministry of Works & Transport",
+     "Damaged or washed-out roads, collapsed bridges, dangerous potholes, blocked road drains, fallen trees on roads."),
+    ("power", "Ministry of Energy / IBEDC Liaison",
+     "Fallen electric poles, exploded or faulty transformers, exposed live wires, prolonged power outages."),
+    ("communications", "Kwara State Ministry of Communications",
+     "Telecom network outages, vandalised masts or fibre cables, and public information or announcements "
+     "needed during major incidents."),
+    ("education", "Kwara State Ministry of Education",
+     "Damaged or unsafe schools, incidents at schools, pupils at risk."),
+    ("environment", "Kwara State Ministry of Environment",
+     "Refuse dumps, blocked drainage, pollution, erosion threatening homes, environmental hazards."),
+]
 
 if USE_PG:
     import psycopg
@@ -43,6 +87,7 @@ def conn():
     else:
         c = sqlite3.connect(DB_PATH)
         c.row_factory = sqlite3.Row
+        c.create_function("now", 0, time.time)
         try:
             with c:
                 yield c
@@ -50,8 +95,12 @@ def conn():
             c.close()
 
 
-def _q(sql: str) -> str:
-    return sql if USE_PG else sql.replace("%s", "?")
+def _x(c, sql: str, params=()):
+    return c.execute(sql if USE_PG else sql.replace("%s", "?"), params)
+
+
+def _in(values) -> str:
+    return ",".join(["%s"] * len(values))
 
 
 def _row(r) -> dict:
@@ -61,29 +110,100 @@ def _row(r) -> dict:
             d[k] = d[k].timestamp()
     if "needs_verification" in d:
         d["needs_verification"] = bool(d["needs_verification"])
+    if "active" in d:
+        d["active"] = bool(d["active"])
     return d
 
 
+SQLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS departments (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, handles TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+    created_at REAL DEFAULT (now())
+);
+CREATE TABLE IF NOT EXISTS incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL, updated_at REAL,
+    category TEXT, urgency TEXT, lga TEXT, landmark TEXT,
+    summary TEXT, agency TEXT, lat REAL, lng REAL,
+    report_count INTEGER DEFAULT 1, trust_score INTEGER,
+    status TEXT DEFAULT 'OPEN', needs_verification INTEGER
+);
+CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER, created_at REAL, channel TEXT, caller TEXT,
+    transcript TEXT, ticket_json TEXT, engine TEXT
+);
+CREATE TABLE IF NOT EXISTS incident_assignments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+    department_id TEXT NOT NULL REFERENCES departments(id),
+    severity TEXT NOT NULL, action_required TEXT, reason TEXT,
+    status TEXT NOT NULL DEFAULT 'NEW', note TEXT,
+    created_at REAL, updated_at REAL, updated_by TEXT,
+    UNIQUE (incident_id, department_id)
+);
+CREATE TABLE IF NOT EXISTS staff (
+    user_id TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'agent',
+    department_id TEXT REFERENCES departments(id), email TEXT, created_at REAL
+);
+"""
+
+
 def init():
-    """Create SQLite tables locally. Postgres schema is applied from supabase/schema.sql."""
-    if USE_PG or CONFIG_ERROR:
+    """Create SQLite tables locally (Postgres tables come from supabase/schema.sql) and seed departments."""
+    if CONFIG_ERROR:
         return
+    try:
+        with conn() as c:
+            if not USE_PG:
+                c.executescript(SQLITE_SCHEMA)
+            if _x(c, "SELECT count(*) AS n FROM departments").fetchone()["n"] == 0:
+                for d in DEFAULT_DEPARTMENTS:
+                    _x(c, "INSERT INTO departments (id, name, handles) VALUES (%s,%s,%s) ON CONFLICT (id) DO NOTHING", d)
+                log.info("Seeded %d departments", len(DEFAULT_DEPARTMENTS))
+    except Exception as e:  # e.g. schema not applied yet: the API reports errors per request instead of crashing
+        log.error("Database init failed: %s", type(e).__name__)
+
+
+# ---------- departments & staff ----------
+def list_departments(active_only=True) -> list[dict]:
     with conn() as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS incidents (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at REAL, updated_at REAL,
-            category TEXT, urgency TEXT, lga TEXT, landmark TEXT,
-            summary TEXT, agency TEXT, lat REAL, lng REAL,
-            report_count INTEGER DEFAULT 1, trust_score INTEGER,
-            status TEXT DEFAULT 'OPEN', needs_verification INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS reports (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            incident_id INTEGER, created_at REAL, channel TEXT, caller TEXT,
-            transcript TEXT, ticket_json TEXT, engine TEXT
-        );
-        """)
+        q = "SELECT id, name, handles, active FROM departments" + (" WHERE active" if USE_PG and active_only else
+                                                                  " WHERE active=1" if active_only else "")
+        return [_row(r) for r in _x(c, q + " ORDER BY id").fetchall()]
+
+
+def add_department(dept_id: str, name: str, handles: str) -> dict:
+    with conn() as c:
+        _x(c, "INSERT INTO departments (id, name, handles) VALUES (%s,%s,%s)", (dept_id, name, handles))
+        return _row(_x(c, "SELECT id, name, handles, active FROM departments WHERE id=%s", (dept_id,)).fetchone())
+
+
+def get_staff(user_id: str) -> dict | None:
+    with conn() as c:
+        r = _x(c, """SELECT s.user_id, s.role, s.department_id, d.name AS department_name
+                     FROM staff s LEFT JOIN departments d ON d.id = s.department_id
+                     WHERE s.user_id = %s""", (str(user_id),)).fetchone()
+        return dict(r) if r else None
+
+
+# ---------- incidents ----------
+def _find_match(c, category, lat, lng):
+    if USE_PG:
+        # serialize concurrent reports of the same category so 15 simultaneous callers make 1 incident
+        c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (category,))
+        return c.execute(
+            f"""SELECT {INCIDENT_COLS} FROM incidents
+                WHERE status='OPEN' AND category=%s AND updated_at > now() - make_interval(secs => %s)
+                  AND ST_DWithin(geom, ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography, %s)
+                ORDER BY updated_at DESC LIMIT 1""",
+            (category, DEDUP_WINDOW_S, lng, lat, DEDUP_RADIUS_M),
+        ).fetchone()
+    rows = c.execute(
+        "SELECT * FROM incidents WHERE status='OPEN' AND category=? AND updated_at>?",
+        (category, time.time() - DEDUP_WINDOW_S),
+    ).fetchall()
+    return next((r for r in rows if _dist_m(lat, lng, r["lat"], r["lng"]) <= DEDUP_RADIUS_M), None)
 
 
 def _dist_m(lat1, lng1, lat2, lng2):
@@ -94,101 +214,149 @@ def _dist_m(lat1, lng1, lat2, lng2):
     return 2 * r * math.asin(math.sqrt(a))
 
 
-def _find_match(c, category, lat, lng):
-    if USE_PG:
-        # serialize concurrent reports of the same category so 15 simultaneous callers make 1 incident
-        c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (category,))
-        return c.execute(
-            f"""SELECT {INCIDENT_COLS} FROM incidents
-                WHERE status IN ('OPEN','DISPATCHED') AND category=%s AND updated_at > now() - make_interval(secs => %s)
-                  AND ST_DWithin(geom, ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography, %s)
-                ORDER BY updated_at DESC LIMIT 1""",
-            (category, DEDUP_WINDOW_S, lng, lat, DEDUP_RADIUS_M),
-        ).fetchone()
-    rows = c.execute(
-        "SELECT * FROM incidents WHERE status IN ('OPEN','DISPATCHED') AND category=? AND updated_at>?",
-        (category, time.time() - DEDUP_WINDOW_S),
-    ).fetchall()
-    return next((r for r in rows if _dist_m(lat, lng, r["lat"], r["lng"]) <= DEDUP_RADIUS_M), None)
+def _upsert_assignment(c, incident_id, a) -> bool:
+    """Add a department to an incident, or raise its severity if a new report makes it worse. True if added."""
+    cur = _x(c, "SELECT id, severity, status FROM incident_assignments WHERE incident_id=%s AND department_id=%s",
+             (incident_id, a["department_id"])).fetchone()
+    if cur is None:
+        _x(c, """INSERT INTO incident_assignments
+                 (incident_id, department_id, severity, action_required, reason, status, created_at, updated_at)
+                 VALUES (%s,%s,%s,%s,%s,'NEW',now(),now())""",
+           (incident_id, a["department_id"], a["severity"], a["action_required"], a["reason"]))
+        return True
+    if SEVERITY_RANK[a["severity"]] > SEVERITY_RANK[cur["severity"]]:
+        # escalated: newer, more serious instructions replace the old ones; a closed assignment reopens
+        status = "NEW" if cur["status"] in ("RESOLVED", "REJECTED") else cur["status"]
+        _x(c, """UPDATE incident_assignments SET severity=%s, action_required=%s, reason=%s, status=%s, updated_at=now()
+                 WHERE id=%s""", (a["severity"], a["action_required"], a["reason"], status, cur["id"]))
+    return False
 
 
-def upsert_incident(ticket, lat, lng, lga, channel, caller, transcript, engine) -> tuple[dict, bool]:
-    """Insert report; merge into a nearby open incident of the same category. Returns (incident, is_new)."""
-    now = "now()" if USE_PG else str(time.time())
+def upsert_incident(ticket, assignments, lat, lng, lga, channel, caller, transcript, engine) -> tuple[dict, bool, list]:
+    """Record a report. Merges into a nearby open incident of the same category.
+
+    assignments: [{department_id, severity, action_required, reason}] already validated against active departments.
+    Returns (incident, is_new, newly_added_department_ids).
+    """
     with conn() as c:
         match = _find_match(c, ticket.category, lat, lng)
         if match:
-            urg = max(match["urgency"], ticket.urgency, key=URGENCY_RANK.get)
+            urg = max(match["urgency"], ticket.urgency, key=SEVERITY_RANK.get)
             trust = min(100, max(match["trust_score"] or 0, ticket.trust_score) + 10)  # corroboration
-            c.execute(
-                _q(f"UPDATE incidents SET report_count=report_count+1, urgency=%s, trust_score=%s, updated_at={now} WHERE id=%s"),
-                (urg, trust, match["id"]),
-            )
+            _x(c, "UPDATE incidents SET report_count=report_count+1, urgency=%s, trust_score=%s, updated_at=now() WHERE id=%s",
+               (urg, trust, match["id"]))
             inc_id, is_new = match["id"], False
         else:
             status = "DISMISSED" if ticket.category == "SPAM_UNCLEAR" else "OPEN"
             vals = (ticket.category, ticket.urgency, lga, ticket.specific_landmark, ticket.incident_summary,
-                    ticket.assigned_agency, lat, lng, ticket.trust_score,
-                    ticket.requires_community_verification, status)
+                    lat, lng, ticket.trust_score, ticket.requires_community_verification, status)
             if USE_PG:
                 inc_id = c.execute(
-                    """INSERT INTO incidents (category, urgency, lga, landmark, summary, agency, lat, lng,
+                    """INSERT INTO incidents (category, urgency, lga, landmark, summary, lat, lng,
                        trust_score, needs_verification, status, geom)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, ST_SetSRID(ST_MakePoint(%s,%s),4326)::geography)
-                       RETURNING id""",
-                    vals + (lng, lat),
-                ).fetchone()["id"]
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, ST_SetSRID(ST_MakePoint(%s,%s),4326)::geography)
+                       RETURNING id""", vals + (lng, lat)).fetchone()["id"]
             else:
                 inc_id = c.execute(
-                    """INSERT INTO incidents (category, urgency, lga, landmark, summary, agency, lat, lng,
+                    """INSERT INTO incidents (category, urgency, lga, landmark, summary, lat, lng,
                        trust_score, needs_verification, status, created_at, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    vals + (time.time(), time.time()),
-                ).lastrowid
+                       VALUES (?,?,?,?,?,?,?,?,?,?,now(),now()) RETURNING id""", vals).fetchone()["id"]
             is_new = True
-        c.execute(
-            _q(f"INSERT INTO reports (incident_id, created_at, channel, caller, transcript, ticket_json, engine) "
-               f"VALUES (%s,{now},%s,%s,%s,%s,%s)"),
-            (inc_id, channel, caller, transcript, ticket.model_dump_json(), engine),
-        )
-        inc = c.execute(_q(f"SELECT {INCIDENT_COLS} FROM incidents WHERE id=%s"), (inc_id,)).fetchone()
-        return _row(inc), is_new
+        added = [a["department_id"] for a in assignments if _upsert_assignment(c, inc_id, a)]
+        _x(c, """INSERT INTO reports (incident_id, created_at, channel, caller, transcript, ticket_json, engine)
+                 VALUES (%s,now(),%s,%s,%s,%s,%s)""",
+           (inc_id, channel, caller, transcript, ticket.model_dump_json(), engine))
+    return get_incident(inc_id, with_reports=False), is_new, added
 
 
-def list_incidents(include_dismissed=False):
-    q = f"SELECT {INCIDENT_COLS} FROM incidents" + ("" if include_dismissed else " WHERE status!='DISMISSED'")
+def _assignments_for(c, incident_ids) -> dict[int, list[dict]]:
+    out: dict[int, list[dict]] = {i: [] for i in incident_ids}
+    if not incident_ids:
+        return out
+    rows = _x(c, f"""SELECT {ASSIGNMENT_COLS} FROM incident_assignments a JOIN departments d ON d.id = a.department_id
+                     WHERE a.incident_id IN ({_in(incident_ids)}) ORDER BY a.id""", tuple(incident_ids)).fetchall()
+    for r in rows:
+        out[r["incident_id"]].append(_row(r))
+    return out
+
+
+def list_incidents(department_id: str | None = None, include_dismissed=False) -> list[dict]:
+    """All incidents (command centre), or only those assigned to one department."""
+    where, params = [], []
+    if not include_dismissed:
+        where.append("status != 'DISMISSED'")
+    if department_id:
+        where.append("id IN (SELECT incident_id FROM incident_assignments WHERE department_id = %s)")
+        params.append(department_id)
+    q = f"SELECT {INCIDENT_COLS} FROM incidents" + (" WHERE " + " AND ".join(where) if where else "")
     with conn() as c:
-        return [_row(r) for r in c.execute(q + " ORDER BY updated_at DESC LIMIT 500").fetchall()]
+        incs = [_row(r) for r in _x(c, q + " ORDER BY updated_at DESC LIMIT 500", tuple(params)).fetchall()]
+        by_id = _assignments_for(c, [i["id"] for i in incs])
+    for i in incs:
+        i["assignments"] = by_id[i["id"]]
+    return incs
 
 
-def get_incident(inc_id: int):
+def get_incident(inc_id: int, with_reports=True) -> dict | None:
     with conn() as c:
-        inc = c.execute(_q(f"SELECT {INCIDENT_COLS} FROM incidents WHERE id=%s"), (inc_id,)).fetchone()
+        inc = _x(c, f"SELECT {INCIDENT_COLS} FROM incidents WHERE id=%s", (inc_id,)).fetchone()
         if not inc:
             return None
-        reps = c.execute(
-            _q("SELECT id, incident_id, created_at, channel, caller, transcript, ticket_json, engine "
-               "FROM reports WHERE incident_id=%s ORDER BY created_at"), (inc_id,)
-        ).fetchall()
         d = _row(inc)
-        d["reports"] = []
-        for r in reps:
-            r = _row(r)
-            t = r.pop("ticket_json")
-            r["ticket"] = t if isinstance(t, dict) else json.loads(t)
-            d["reports"].append(r)
+        d["assignments"] = _assignments_for(c, [inc_id])[inc_id]
+        if with_reports:
+            d["reports"] = []
+            for r in _x(c, """SELECT id, created_at, channel, caller, transcript, ticket_json, engine
+                              FROM reports WHERE incident_id=%s ORDER BY created_at""", (inc_id,)).fetchall():
+                r = _row(r)
+                t = r.pop("ticket_json")
+                r["ticket"] = t if isinstance(t, dict) else json.loads(t)
+                d["reports"].append(r)
         return d
 
 
-def set_status(inc_id: int, status: str):
-    now = "now()" if USE_PG else str(time.time())
+def set_incident_status(inc_id: int, status: str):
     with conn() as c:
-        c.execute(_q(f"UPDATE incidents SET status=%s, updated_at={now} WHERE id=%s"), (status, inc_id))
+        _x(c, "UPDATE incidents SET status=%s, updated_at=now() WHERE id=%s", (status, inc_id))
 
 
-def is_staff(user_id: str) -> bool:
-    """Staff allowlist lives in Postgres. In local SQLite mode every signed-in user counts as staff."""
-    if not USE_PG:
-        return True
+# ---------- assignments ----------
+def get_assignment(assignment_id: int) -> dict | None:
     with conn() as c:
-        return c.execute("SELECT 1 FROM staff WHERE user_id = %s", (user_id,)).fetchone() is not None
+        r = _x(c, f"""SELECT {ASSIGNMENT_COLS} FROM incident_assignments a JOIN departments d ON d.id = a.department_id
+                      WHERE a.id=%s""", (assignment_id,)).fetchone()
+        return _row(r) if r else None
+
+
+def update_assignment(assignment_id: int, status: str, note: str | None, user_id: str) -> int:
+    """Change one department's status. Closes the incident when every department is done. Returns incident id."""
+    with conn() as c:
+        inc_id = _x(c, "SELECT incident_id FROM incident_assignments WHERE id=%s", (assignment_id,)).fetchone()["incident_id"]
+        _x(c, """UPDATE incident_assignments SET status=%s, note=COALESCE(%s, note), updated_by=%s, updated_at=now()
+                 WHERE id=%s""", (status, note, str(user_id), assignment_id))
+        statuses = [r["status"] for r in _x(c, "SELECT status FROM incident_assignments WHERE incident_id=%s",
+                                            (inc_id,)).fetchall()]
+        done = statuses and all(s in ("RESOLVED", "REJECTED") for s in statuses) and "RESOLVED" in statuses
+        cur = _x(c, "SELECT status FROM incidents WHERE id=%s", (inc_id,)).fetchone()["status"]
+        if done and cur == "OPEN":
+            _x(c, "UPDATE incidents SET status='RESOLVED', updated_at=now() WHERE id=%s", (inc_id,))
+        elif not done and cur == "RESOLVED":
+            _x(c, "UPDATE incidents SET status='OPEN', updated_at=now() WHERE id=%s", (inc_id,))
+        else:
+            _x(c, "UPDATE incidents SET updated_at=now() WHERE id=%s", (inc_id,))  # wake Realtime listeners
+        return inc_id
+
+
+def add_assignment(inc_id: int, department_id: str, severity: str, action_required: str, reason: str) -> bool:
+    with conn() as c:
+        added = _upsert_assignment(c, inc_id, {"department_id": department_id, "severity": severity,
+                                               "action_required": action_required, "reason": reason})
+        _x(c, "UPDATE incidents SET status=CASE WHEN status='RESOLVED' THEN 'OPEN' ELSE status END, updated_at=now() "
+              "WHERE id=%s", (inc_id,))
+        return added
+
+
+def department_has_incident(department_id: str, inc_id: int) -> bool:
+    with conn() as c:
+        return _x(c, "SELECT 1 FROM incident_assignments WHERE incident_id=%s AND department_id=%s",
+                  (inc_id, department_id)).fetchone() is not None

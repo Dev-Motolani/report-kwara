@@ -6,17 +6,6 @@ import httpx
 
 log = logging.getLogger("channels")
 
-# Responder phone numbers per agency keyword (set real numbers in .env as comma-separated lists)
-RESPONDERS = {
-    "Police": os.getenv("RESPONDERS_POLICE", ""),
-    "FRSC": os.getenv("RESPONDERS_FRSC", ""),
-    "Fire": os.getenv("RESPONDERS_FIRE", ""),
-    "Water": os.getenv("RESPONDERS_WATER", ""),
-    "Works": os.getenv("RESPONDERS_WORKS", ""),
-    "KWSPHCDA": os.getenv("RESPONDERS_HEALTH", ""),
-}
-
-
 async def transcribe(audio_url: str, auth: tuple[str, str] | None = None, headers: dict | None = None) -> str:
     """Download audio and transcribe with OpenAI Whisper (only speech-to-text step; triage is Claude)."""
     key = os.getenv("OPENAI_API_KEY")
@@ -36,19 +25,11 @@ async def transcribe(audio_url: str, auth: tuple[str, str] | None = None, header
         return r.json().get("text", "")
 
 
-def recipients_for(agency: str) -> list[str]:
-    nums = []
-    for k, v in RESPONDERS.items():
-        if k.lower() in agency.lower() and v:
-            nums += [n.strip() for n in v.split(",") if n.strip()]
-    return nums
-
-
 async def send_sms(to: list[str], message: str) -> dict:
-    """Send SMS via Africa's Talking. Logs only when credentials are missing (demo mode)."""
+    """Send SMS via Africa's Talking (used for the caller's confirmation). Logs only when unconfigured."""
     user, key = os.getenv("AT_USERNAME"), os.getenv("AT_API_KEY")
     if not (user and key and to):
-        log.info("[SMS demo] to=%s msg=%s", to or "(no responders configured)", message)
+        log.info("[SMS demo] to=%s msg=%s", to, message)
         return {"demo": True}
     base = "https://api.sandbox.africastalking.com" if user == "sandbox" else "https://api.africastalking.com"
     data = {"username": user, "to": ",".join(to), "message": message}

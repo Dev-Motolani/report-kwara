@@ -1,4 +1,5 @@
-"""Report Kwara API: voice/WhatsApp intake -> Claude triage -> dedup -> dispatch -> live dashboard.
+"""Report Kwara API: one public line (voice/WhatsApp) -> AI triage -> routed to departments -> each
+department works its incidents on its own dashboard; the State Command Centre oversees all.
 
 Runs locally with uvicorn and on Vercel as a serverless function (see index.py). Work is done inside
 the request, not in background tasks, because Vercel may freeze a function once it has responded.
@@ -14,13 +15,15 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from typing import Literal  # noqa: E402
+
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request  # noqa: E402
 from fastapi.responses import FileResponse, PlainTextResponse, Response  # noqa: E402
-from pydantic import BaseModel  # noqa: E402
+from pydantic import BaseModel, Field  # noqa: E402
 
 from . import auth, channels, db  # noqa: E402
 from .kwara import locate  # noqa: E402
-from .triage import triage  # noqa: E402
+from .triage import clean_assignments, triage  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("report_kwara")
@@ -34,41 +37,68 @@ db.init()
 
 # ---------- core pipeline ----------
 async def process_report(transcript: str, channel: str, caller: str = "") -> dict:
-    ticket, engine = await asyncio.to_thread(triage, transcript)
+    """Triage a report, route it to departments, merge duplicates. Departments pick it up from their dashboards."""
+    departments = await asyncio.to_thread(db.list_departments)
+    ticket, engine = await asyncio.to_thread(triage, transcript, departments)
+    assignments = clean_assignments(ticket, departments)
     lat, lng, lga = locate(ticket.lga, ticket.specific_landmark, transcript)
     if ticket.lga != "Unknown":
         lga = ticket.lga
-    incident, is_new = await asyncio.to_thread(
-        db.upsert_incident, ticket, lat, lng, lga, channel, caller, transcript, engine
+    incident, is_new, added = await asyncio.to_thread(
+        db.upsert_incident, ticket, assignments, lat, lng, lga, channel, caller, transcript, engine
     )
-
-    # Dispatch: alert responders once per incident, and again when it escalates to many reports
-    if incident["status"] in ("OPEN", "DISPATCHED") and incident["urgency"] in ("CRITICAL", "HIGH") and (
-        is_new or incident["report_count"] in (5, 15)
-    ):
-        msg = (f"REPORT KWARA #{incident['id']} [{incident['urgency']}] {incident['summary']} "
-               f"@ {incident['landmark']}, {incident['lga']} LGA. Reports: {incident['report_count']}. "
-               f"Map: https://maps.google.com/?q={incident['lat']},{incident['lng']}")
-        await channels.send_sms(channels.recipients_for(incident["agency"]), msg[:459])
-
-    log.info("Incident #%s %s (%s, new=%s, engine=%s)", incident["id"], ticket.category, ticket.urgency, is_new, engine)
-    return {"incident": incident, "is_new": is_new, "ticket": ticket.model_dump(), "engine": engine}
+    log.info("Incident #%s %s (%s, new=%s, engine=%s) -> %s", incident["id"], ticket.category, ticket.urgency,
+             is_new, engine, [a["department_id"] for a in assignments] or "no department")
+    return {"incident": incident, "is_new": is_new, "added_departments": added,
+            "ticket": ticket.model_dump(), "engine": engine}
 
 
-# ---------- Dashboard / web intake ----------
+# ---------- department scoping ----------
+def _scope(inc: dict, staff: dict) -> dict:
+    """What a staff member may see of an incident.
+
+    Command centre: everything. Department: its own assignment in full; for other departments on the same
+    incident, only who they are and their status (for coordination), not their instructions or notes.
+    """
+    active = [a for a in inc["assignments"] if a["status"] in db.ACTIVE_ASSIGNMENT]
+    inc["needs_routing"] = inc["status"] == "OPEN" and not active
+    if staff["role"] == "admin":
+        return inc
+    mine = [a for a in inc["assignments"] if a["department_id"] == staff["department_id"]]
+    inc["my_assignment"] = mine[0] if mine else None
+    inc["assignments"] = [a if a["department_id"] == staff["department_id"] else
+                          {k: a[k] for k in ("department_id", "department_name", "status", "severity")}
+                          for a in inc["assignments"]]
+    inc.pop("needs_routing", None)
+    return inc
+
+
+def _require_access(inc_id: int, staff: dict) -> dict:
+    inc = db.get_incident(inc_id)
+    # 404 rather than 403 so departments can't probe which incident numbers exist elsewhere
+    if not inc or (staff["role"] != "admin" and not any(a["department_id"] == staff["department_id"]
+                                                         for a in inc["assignments"])):
+        raise HTTPException(404, "Incident not found")
+    return inc
+
+
+# ---------- Dashboard API ----------
 class TextReport(BaseModel):
     transcript: str
     channel: str = "web"
     caller: str = ""
 
 
-@app.post("/api/report", dependencies=[Depends(auth.require_staff)])
-async def report(body: TextReport):
+@app.post("/api/report")
+async def report(body: TextReport, staff: dict = Depends(auth.require_admin)):
+    """Command centre: log a report by hand (walk-ins, radio) or simulate a call."""
     if not body.transcript.strip():
         raise HTTPException(400, "Empty transcript")
     if len(body.transcript) > 4000:
         raise HTTPException(413, "Transcript too long")
-    return await process_report(body.transcript, body.channel, body.caller)
+    res = await process_report(body.transcript, body.channel, body.caller)
+    res["incident"] = _scope(res["incident"], staff)
+    return res
 
 
 @app.get("/api/config")
@@ -83,23 +113,83 @@ def config():
     }
 
 
-@app.get("/api/incidents", dependencies=[Depends(auth.require_staff)])
-def incidents(all: bool = False):
-    return db.list_incidents(include_dismissed=all)
+@app.get("/api/me")
+def me(staff: dict = Depends(auth.require_staff)):
+    return staff
 
 
-@app.get("/api/incidents/{inc_id}", dependencies=[Depends(auth.require_staff)])
-def incident(inc_id: int):
-    d = db.get_incident(inc_id)
-    if not d:
-        raise HTTPException(404)
-    return d
+@app.get("/api/departments")
+def departments(staff: dict = Depends(auth.require_staff)):
+    return db.list_departments(active_only=False)
 
 
-@app.post("/api/incidents/{inc_id}/status", dependencies=[Depends(auth.require_staff)])
-def update_status(inc_id: int, status: str = Query(pattern="^(OPEN|DISPATCHED|RESOLVED|DISMISSED)$")):
-    db.set_status(inc_id, status)
-    return db.get_incident(inc_id)
+class NewDepartment(BaseModel):
+    id: str = Field(pattern=r"^[a-z][a-z0-9_]{1,40}$")
+    name: str = Field(min_length=3, max_length=120)
+    handles: str = Field(min_length=10, max_length=600)
+
+
+@app.post("/api/departments")
+def onboard_department(body: NewDepartment, staff: dict = Depends(auth.require_admin)):
+    """Onboard a ministry/agency. The AI starts routing to it on the next report, using `handles`."""
+    if any(d["id"] == body.id for d in db.list_departments(active_only=False)):
+        raise HTTPException(409, "A department with this id already exists")
+    return db.add_department(body.id, body.name, body.handles)
+
+
+@app.get("/api/incidents")
+def incidents(department: str | None = None, all: bool = False, staff: dict = Depends(auth.require_staff)):
+    if staff["role"] != "admin":
+        department = staff["department_id"]  # a department can never widen its own view
+    return [_scope(i, staff) for i in db.list_incidents(department_id=department, include_dismissed=all)]
+
+
+@app.get("/api/incidents/{inc_id}")
+def incident(inc_id: int, staff: dict = Depends(auth.require_staff)):
+    return _scope(_require_access(inc_id, staff), staff)
+
+
+class AssignmentUpdate(BaseModel):
+    status: Literal["NEW", "ACKNOWLEDGED", "IN_PROGRESS", "RESOLVED", "REJECTED"]
+    note: str | None = Field(default=None, max_length=1000)
+
+
+@app.post("/api/assignments/{assignment_id}/status")
+def update_assignment(assignment_id: int, body: AssignmentUpdate, staff: dict = Depends(auth.require_staff)):
+    """A department updates its own part of an incident. REJECTED = 'not ours', which flags it for re-routing."""
+    a = db.get_assignment(assignment_id)
+    if not a or (staff["role"] != "admin" and a["department_id"] != staff["department_id"]):
+        raise HTTPException(404, "Assignment not found")
+    if body.status == "NEW" and staff["role"] != "admin":
+        raise HTTPException(403, "Only the command centre can reset an assignment")
+    inc_id = db.update_assignment(assignment_id, body.status, body.note, staff["id"])
+    return _scope(db.get_incident(inc_id), staff)
+
+
+class NewAssignment(BaseModel):
+    department_id: str
+    severity: Literal["CRITICAL", "HIGH", "MODERATE", "LOW"]
+    action_required: str = Field(min_length=3, max_length=600)
+
+
+@app.post("/api/incidents/{inc_id}/assign")
+def assign(inc_id: int, body: NewAssignment, staff: dict = Depends(auth.require_admin)):
+    """Command centre: route an incident to another department (or raise an existing one's severity)."""
+    _require_access(inc_id, staff)
+    if body.department_id not in {d["id"] for d in db.list_departments()}:
+        raise HTTPException(400, "Unknown or inactive department")
+    db.add_assignment(inc_id, body.department_id, body.severity, body.action_required,
+                      f"Routed by {staff['email'] or 'command centre'}")
+    return _scope(db.get_incident(inc_id), staff)
+
+
+@app.post("/api/incidents/{inc_id}/status")
+def incident_status(inc_id: int, status: Literal["OPEN", "RESOLVED", "DISMISSED"],
+                    staff: dict = Depends(auth.require_admin)):
+    """Command centre: close, dismiss (prank/duplicate) or reopen a whole incident."""
+    _require_access(inc_id, staff)
+    db.set_incident_status(inc_id, status)
+    return _scope(db.get_incident(inc_id), staff)
 
 
 # ---------- Africa's Talking voice ----------

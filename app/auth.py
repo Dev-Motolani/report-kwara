@@ -9,6 +9,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import time
 
 import httpx
@@ -38,7 +39,8 @@ ON_VERCEL = bool(os.getenv("VERCEL"))
 _errors: list[str] = []
 
 # Both values are sent to every browser, so anything that isn't the public URL and public key is withheld.
-if SUPABASE_URL and not SUPABASE_URL.startswith("https://"):
+_LOCAL_URL = re.match(r"^http://(localhost|127\.0\.0\.1)(:\d+)?$", SUPABASE_URL)  # supabase start / tests
+if SUPABASE_URL and not (SUPABASE_URL.startswith("https://") or _LOCAL_URL):
     SUPABASE_URL = ""
     _errors.append("SUPABASE_URL must be the project URL (https://<ref>.supabase.co); "
                    "it currently holds something else, possibly a key in the wrong field.")
@@ -86,21 +88,41 @@ async def _fetch_user(token: str) -> dict | None:
     return user
 
 
+LOCAL_ADMIN = {"id": "local", "email": "local-demo", "role": "admin", "department_id": None,
+               "department_name": "State Command Centre (local demo)"}
+
+
 async def require_staff(authorization: str = Header("")) -> dict:
-    """FastAPI dependency: a signed-in user who is listed in the staff table."""
+    """FastAPI dependency: a signed-in user on the staff list.
+
+    Returns {id, email, role ('admin' | 'agent'), department_id, department_name}. Agents only ever see and act on
+    their own department's assignments; admins are the State Command Centre and see everything.
+    """
     if LOCKED:
         raise HTTPException(503, CONFIG_ERROR or "Server auth is not configured (set SUPABASE_URL and SUPABASE_ANON_KEY)")
     if not AUTH_ENABLED:
-        return {"id": "local", "email": "local-demo"}
+        return LOCAL_ADMIN
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token:
         raise HTTPException(401, "Sign in required")
     user = await _fetch_user(token)
     if not user:
         raise HTTPException(401, "Session expired, sign in again")
-    if not db.is_staff(user["id"]):
+    staff = db.get_staff(user["id"])
+    if not staff:
         raise HTTPException(403, "This account is not on the staff list")
-    return user
+    if staff["role"] != "admin" and not staff["department_id"]:
+        raise HTTPException(403, "This account has no department. Ask the command centre to assign one.")
+    return {"id": user["id"], "email": user.get("email", ""), "role": staff["role"],
+            "department_id": staff["department_id"],
+            "department_name": staff["department_name"] or "State Command Centre"}
+
+
+async def require_admin(authorization: str = Header("")) -> dict:
+    staff = await require_staff(authorization)
+    if staff["role"] != "admin":
+        raise HTTPException(403, "Only the State Command Centre can do this")
+    return staff
 
 
 # ---------- webhooks ----------

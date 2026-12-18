@@ -1,6 +1,18 @@
 -- Report Kwara schema for Supabase (Postgres + PostGIS). Safe to re-run.
+-- Departments are seeded by the app on first start (app/db.py DEFAULT_DEPARTMENTS).
 create extension if not exists postgis with schema extensions;
 
+-- ---------- departments: every agency/ministry onboarded onto the platform ----------
+-- "handles" is read by the AI when routing, so a new department starts receiving reports as soon as it is added.
+create table if not exists public.departments (
+  id text primary key check (id ~ '^[a-z][a-z0-9_]{1,40}$'),
+  name text not null,
+  handles text not null,
+  active boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+-- ---------- incidents: one per real-world event (duplicate calls merge into it) ----------
 create table if not exists public.incidents (
   id bigint generated always as identity primary key,
   created_at timestamptz not null default now(),
@@ -10,7 +22,7 @@ create table if not exists public.incidents (
   lga text,
   landmark text,
   summary text,
-  agency text,
+  agency text,  -- legacy, unused
   lat double precision not null,
   lng double precision not null,
   geom extensions.geography(Point, 4326) not null,
@@ -22,6 +34,7 @@ create table if not exists public.incidents (
 create index if not exists incidents_geom_idx on public.incidents using gist (geom);
 create index if not exists incidents_open_idx on public.incidents (status, category, updated_at);
 
+-- ---------- reports: every individual call / message ----------
 create table if not exists public.reports (
   id bigint generated always as identity primary key,
   incident_id bigint references public.incidents(id) on delete cascade,
@@ -34,31 +47,85 @@ create table if not exists public.reports (
 );
 create index if not exists reports_incident_idx on public.reports (incident_id);
 
--- Staff allowlist: only these Supabase Auth users may use the dashboard and API.
--- Add someone (after creating their user under Authentication > Users):
---   insert into public.staff (user_id) select id from auth.users where email = 'officer@example.com';
+-- ---------- assignments: which departments must act on an incident, with their own severity and status ----------
+create table if not exists public.incident_assignments (
+  id bigint generated always as identity primary key,
+  incident_id bigint not null references public.incidents(id) on delete cascade,
+  department_id text not null references public.departments(id),
+  severity text not null check (severity in ('CRITICAL','HIGH','MODERATE','LOW')),
+  action_required text,
+  reason text,
+  status text not null default 'NEW'
+    check (status in ('NEW','ACKNOWLEDGED','IN_PROGRESS','RESOLVED','REJECTED')),
+  note text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  updated_by text,
+  unique (incident_id, department_id)
+);
+create index if not exists assignments_dept_idx on public.incident_assignments (department_id, status);
+
+-- ---------- staff: who may sign in, and which department they belong to ----------
+-- role 'admin' = State Command Centre (sees everything, re-routes). role 'agent' = one department only.
 create table if not exists public.staff (
   user_id uuid primary key references auth.users(id) on delete cascade,
-  role text not null default 'dispatcher',
+  role text not null default 'agent',
   created_at timestamptz not null default now()
 );
+alter table public.staff add column if not exists department_id text references public.departments(id);
+alter table public.staff add column if not exists email text;
+update public.staff set role = 'admin' where role not in ('admin', 'agent');  -- earlier 'dispatcher' rows
+alter table public.staff drop constraint if exists staff_role_check;
+alter table public.staff add constraint staff_role_check check (role in ('admin', 'agent'));
+alter table public.staff drop constraint if exists staff_agent_has_department;
+alter table public.staff add constraint staff_agent_has_department check (role = 'admin' or department_id is not null);
 
+-- ---------- helper functions used by RLS ----------
 create or replace function public.is_staff() returns boolean
 language sql stable security definer set search_path = public as $$
   select exists (select 1 from public.staff where user_id = auth.uid());
 $$;
+create or replace function public.is_admin() returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.staff where user_id = auth.uid() and role = 'admin');
+$$;
+create or replace function public.my_department() returns text
+language sql stable security definer set search_path = public as $$
+  select department_id from public.staff where user_id = auth.uid();
+$$;
 
--- Row Level Security: the backend connects as the postgres role (bypasses RLS).
--- In the browser only signed-in staff can read incidents (needed for Realtime). Nobody reads reports or staff
--- directly; they hold caller phone numbers and go through the API instead.
+-- ---------- Row Level Security ----------
+-- The backend connects as the postgres role (bypasses RLS) and enforces the same rules in the API.
+-- In the browser (Realtime), a department only receives its own assignments and the incidents behind them.
+alter table public.departments enable row level security;
 alter table public.incidents enable row level security;
 alter table public.reports enable row level security;
+alter table public.incident_assignments enable row level security;
 alter table public.staff enable row level security;
+
 drop policy if exists "anon can read incidents" on public.incidents;
 drop policy if exists "staff can read incidents" on public.incidents;
-create policy "staff can read incidents" on public.incidents for select to authenticated using (public.is_staff());
+drop policy if exists "department reads assigned incidents" on public.incidents;
+create policy "department reads assigned incidents" on public.incidents for select to authenticated using (
+  public.is_admin() or exists (
+    select 1 from public.incident_assignments a
+    where a.incident_id = incidents.id and a.department_id = public.my_department()
+  )
+);
 
--- Live map updates
+drop policy if exists "department reads own assignments" on public.incident_assignments;
+create policy "department reads own assignments" on public.incident_assignments for select to authenticated using (
+  public.is_admin() or department_id = public.my_department()
+);
+
+drop policy if exists "staff read departments" on public.departments;
+create policy "staff read departments" on public.departments for select to authenticated using (public.is_staff());
+-- reports (caller phone numbers) and staff: no browser access at all; served only through the API.
+
+-- ---------- Realtime ----------
 do $$ begin
   alter publication supabase_realtime add table public.incidents;
+exception when duplicate_object then null; end $$;
+do $$ begin
+  alter publication supabase_realtime add table public.incident_assignments;
 exception when duplicate_object then null; end $$;

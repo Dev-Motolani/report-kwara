@@ -3,84 +3,113 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Report Kwara Command</title>
+<title>Report Kwara Dashboard</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <style>
   :root { --bg:#0f1720; --panel:#16212d; --line:#243444; --text:#e6edf3; --muted:#8aa0b4;
-          --crit:#ef4444; --high:#f59e0b; --mod:#3b82f6; --low:#64748b; --ok:#22c55e; }
+          --crit:#ef4444; --high:#f59e0b; --mod:#3b82f6; --low:#64748b; --ok:#22c55e; --route:#a855f7; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; flex-direction:column; }
-  header { display:flex; align-items:center; gap:16px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+  header { display:flex; align-items:center; gap:12px 16px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
   header h1 { font-size:18px; margin:0; } header h1 span { color:var(--ok); }
-  .stats { display:flex; gap:10px; margin-left:auto; flex-wrap:wrap; }
+  #deptName { font-size:13px; color:var(--muted); }
+  .stats { display:flex; gap:8px; margin-left:auto; flex-wrap:wrap; }
   .stat { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:4px 10px; font-size:12px; color:var(--muted); }
   .stat b { color:var(--text); font-size:15px; margin-right:4px; }
   .live { width:8px; height:8px; border-radius:50%; background:var(--ok); display:inline-block; margin-right:6px; animation:pulse 1.5s infinite; }
   @keyframes pulse { 50% { opacity:.3; } }
-  main { flex:1; display:grid; grid-template-columns: minmax(0,1fr) 380px; min-height:0; overflow:hidden; }
+  main { flex:1; display:grid; grid-template-columns: minmax(0,1fr) 400px; min-height:0; overflow:hidden; }
   main > * { min-width:0; }
   #map { height:100%; }
   aside { border-left:1px solid var(--line); display:flex; flex-direction:column; min-height:0; background:var(--panel); }
   .sim { padding:12px; border-bottom:1px solid var(--line); }
-  .sim textarea { width:100%; height:64px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px; font:inherit; font-size:13px; resize:vertical; }
-  .row { display:flex; gap:6px; margin-top:6px; flex-wrap:wrap; }
-  button, select { background:#1f6feb; color:white; border:0; border-radius:6px; padding:6px 10px; font:inherit; font-size:13px; cursor:pointer; }
+  textarea, input[type=text] { width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px; font:inherit; font-size:13px; }
+  .sim textarea { height:60px; resize:vertical; }
+  .row { display:flex; gap:6px; margin-top:6px; flex-wrap:wrap; align-items:center; }
+  button, select { background:#1f6feb; color:white; border:0; border-radius:6px; padding:6px 10px; font:inherit; font-size:13px; cursor:pointer; max-width:100%; }
   button.ghost, select { background:var(--bg); border:1px solid var(--line); color:var(--text); }
-  button:disabled { opacity:.5; }
-  .filters { padding:8px 12px; border-bottom:1px solid var(--line); display:flex; gap:6px; }
+  button.ok { background:#15803d; } button.warn { background:#b45309; } button.danger { background:#b91c1c; }
+  button:disabled { opacity:.5; cursor:default; }
+  .filters { padding:8px 12px; border-bottom:1px solid var(--line); display:flex; gap:6px; flex-wrap:wrap; }
   #list { overflow-y:auto; flex:1; }
   .card { padding:10px 12px; border-bottom:1px solid var(--line); cursor:pointer; border-left:4px solid var(--low); }
   .card:hover { background:#1b2836; }
   .card.CRITICAL { border-left-color:var(--crit); } .card.HIGH { border-left-color:var(--high); } .card.MODERATE { border-left-color:var(--mod); }
+  .card.routing { border-left-color:var(--route); }
   .card.flash { animation:flash 2s; } @keyframes flash { from { background:#3b2a12; } }
-  .card .top { display:flex; justify-content:space-between; font-size:11px; color:var(--muted); }
+  .card .top { display:flex; justify-content:space-between; gap:8px; font-size:11px; color:var(--muted); }
   .card .sum { font-size:14px; margin:4px 0; }
-  .badge { font-size:10px; padding:1px 6px; border-radius:10px; background:var(--line); margin-right:4px; }
-  .badge.c { background:var(--crit); } .badge.h { background:var(--high); color:#111; }
-  #detail { position:fixed; inset:auto 16px 16px auto; width:min(440px, calc(100vw - 32px)); max-height:70vh; overflow:auto; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; z-index:1000; display:none; box-shadow:0 10px 40px #0008; }
-  #detail h3 { margin:0 0 6px; font-size:16px; } #detail .rep { background:var(--bg); border-radius:6px; padding:8px; margin-top:8px; font-size:12px; }
-  #detail .muted { color:var(--muted); font-size:12px; }
-  #login { position:fixed; inset:0; background:var(--bg); z-index:3000; display:flex; align-items:center; justify-content:center; padding:16px; }
-  #login[hidden] { display:none; }
-  #login form { width:min(360px, 100%); background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:24px; display:flex; flex-direction:column; gap:12px; }
+  .card .task { font-size:12px; color:#cbd5e1; margin:4px 0; }
+  .badge { display:inline-block; font-size:10px; padding:1px 6px; border-radius:10px; background:var(--line); margin:2px 4px 2px 0; }
+  .badge.c { background:var(--crit); } .badge.h { background:var(--high); color:#111; } .badge.m { background:var(--mod); }
+  .badge.route { background:var(--route); }
+  .st-NEW { background:#be123c; } .st-ACKNOWLEDGED { background:#a16207; } .st-IN_PROGRESS { background:#1d4ed8; }
+  .st-RESOLVED { background:#15803d; } .st-REJECTED { background:#52525b; text-decoration:line-through; }
+  #detail { position:fixed; inset:auto 16px 16px auto; width:min(480px, calc(100vw - 32px)); max-height:78vh; overflow:auto; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; z-index:1000; display:none; box-shadow:0 10px 40px #0008; }
+  #detail h3 { margin:0 0 6px; font-size:16px; }
+  #detail h4 { margin:14px 0 6px; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .box { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; margin-top:8px; font-size:13px; }
+  .box.mine { border-color:#1f6feb; }
+  .muted { color:var(--muted); font-size:12px; }
+  .overlay { position:fixed; inset:0; background:var(--bg); z-index:3000; display:flex; align-items:center; justify-content:center; padding:16px; }
+  .overlay[hidden] { display:none; }
+  .overlay form, .overlay .panel { width:min(380px, 100%); background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:24px; display:flex; flex-direction:column; gap:12px; }
   #login h2 { margin:0; } #login h2 span { color:var(--ok); }
   #login p { margin:0; color:var(--muted); font-size:13px; }
-  #login label { display:flex; flex-direction:column; gap:4px; font-size:13px; color:var(--muted); }
+  label { display:flex; flex-direction:column; gap:4px; font-size:13px; color:var(--muted); }
   #login input { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:9px; font:inherit; }
   #login button { padding:10px; }
   #loginErr { color:var(--crit) !important; min-height:1em; }
-  #toast { position:fixed; top:64px; left:50%; transform:translateX(-50%); background:var(--crit); color:white; padding:10px 18px; border-radius:8px; font-weight:600; display:none; z-index:2000; }
-  @media (max-width: 800px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows: 45vh minmax(0,1fr); } aside { border-left:0; } }
+  #depts { background:#0f1720e6; }
+  #depts .panel { width:min(560px, 100%); max-height:90vh; overflow:auto; }
+  #toast { position:fixed; top:64px; left:50%; transform:translateX(-50%); background:var(--crit); color:white; padding:10px 18px; border-radius:8px; font-weight:600; display:none; z-index:2000; max-width:calc(100vw - 32px); }
+  .admin-only { display:none; } body.admin .admin-only { display:revert; } body.admin .sim.admin-only { display:block; }
+  @media (max-width: 800px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows: 40vh minmax(0,1fr); } aside { border-left:0; } }
 </style>
 </head>
 <body>
 <header>
-  <h1>Report <span>Kwara</span> · Command Centre</h1>
+  <h1>Report <span>Kwara</span></h1>
+  <span id="deptName"></span>
   <span style="font-size:12px;color:var(--muted)"><span class="live"></span>Live</span>
-  <div class="stats">
-    <div class="stat"><b id="sOpen">0</b>open</div>
-    <div class="stat"><b id="sCrit" style="color:var(--crit)">0</b>critical</div>
-    <div class="stat"><b id="sReports">0</b>calls</div>
-    <div class="stat"><b id="sLga">0</b>LGAs</div>
-  </div>
+  <div class="stats" id="stats"></div>
+  <button class="ghost admin-only" id="deptBtn">Departments</button>
   <span id="who" style="font-size:12px;color:var(--muted);display:none"><span id="whoEmail"></span> · <a href="#" id="signout" style="color:var(--muted)">Sign out</a></span>
 </header>
-<div id="login" hidden>
+
+<div id="login" class="overlay" hidden>
   <form id="loginForm">
     <h2>Report <span>Kwara</span></h2>
-    <p>Staff sign-in for the command centre.</p>
+    <p>Staff sign-in. You'll see the incidents assigned to your department.</p>
     <label>Email<input type="email" id="email" required autocomplete="username"></label>
     <label>Password<input type="password" id="password" required autocomplete="current-password"></label>
     <button type="submit" id="loginBtn">Sign in</button>
     <p id="loginErr" role="alert"></p>
   </form>
 </div>
+
+<div id="depts" class="overlay" hidden>
+  <div class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0">Departments</h3><button class="ghost" id="deptClose">✕</button></div>
+    <p class="muted" style="margin:0">The AI routes each report using these descriptions. A department you add starts receiving reports immediately.</p>
+    <div id="deptList"></div>
+    <h4 style="margin:8px 0 0">Onboard a department</h4>
+    <form id="deptForm" style="padding:0;border:0;background:none;width:100%">
+      <label>ID (lowercase, e.g. agriculture)<input type="text" id="dId" required pattern="[a-z][a-z0-9_]{1,40}"></label>
+      <label>Name<input type="text" id="dName" required minlength="3"></label>
+      <label>What it handles (the AI reads this)<textarea id="dHandles" required minlength="10" rows="3"></textarea></label>
+      <button type="submit">Add department</button>
+      <p id="deptErr" class="muted" role="alert"></p>
+    </form>
+  </div>
+</div>
+
 <main>
   <div id="map"></div>
   <aside>
-    <div class="sim">
-      <div style="font-size:12px;color:var(--muted);margin-bottom:4px">Simulate a citizen call (transcript)</div>
+    <div class="sim admin-only">
+      <div class="muted" style="margin-bottom:4px">Log a report by hand, or simulate a citizen call</div>
       <textarea id="tx" placeholder="Type what a caller would say…"></textarea>
       <div class="row">
         <select id="samples"><option value="">Sample calls…</option></select>
@@ -89,8 +118,9 @@
       </div>
     </div>
     <div class="filters">
-      <select id="fCat"><option value="">All categories</option><option>SECURITY</option><option>ACCIDENT_MEDICAL</option><option>INFRASTRUCTURE</option></select>
-      <select id="fStatus"><option value="">Active</option><option>OPEN</option><option>DISPATCHED</option><option>RESOLVED</option></select>
+      <select id="fDept" class="admin-only"><option value="">All departments</option></select>
+      <select id="fStatus"></select>
+      <select id="fCat"><option value="">All categories</option><option value="SECURITY">Security</option><option value="ACCIDENT_MEDICAL">Accident / medical</option><option value="INFRASTRUCTURE">Infrastructure</option></select>
     </div>
     <div id="list"></div>
   </aside>
@@ -105,83 +135,193 @@ const SAMPLES = [
   "Fire dey burn for Oja Oba market, the thing don spread to three shops",
   "Transformer fall down for Tanke near the junction, wire dey for road",
   "The PHC in Omu-Aran has no nurse since last month, pregnant women are suffering",
+  "Flood don carry the bridge for Lafiagi, people no fit cross",
   "Ina n jo ni ile kan ni Offa, e jowo e ran awon panapana",
   "hello hello… sorry wrong number",
 ];
+const RANK = { CRITICAL:3, HIGH:2, MODERATE:1, LOW:0 };
 const COLORS = { CRITICAL:'#ef4444', HIGH:'#f59e0b', MODERATE:'#3b82f6', LOW:'#64748b' };
 const ICON = { SECURITY:'🛡️', ACCIDENT_MEDICAL:'🚑', INFRASTRUCTURE:'🛠️', SPAM_UNCLEAR:'❔' };
-const map = L.map('map').setView([8.9, 4.7], 8);
-L.tileLayer('https://{s}.basemap.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-  attribution:'&copy; OpenStreetMap &copy; CARTO', maxZoom:18 }).addTo(map);
-const incidents = new Map(), markers = new Map();
+const STATUS_LABEL = { NEW:'New', ACKNOWLEDGED:'Acknowledged', IN_PROGRESS:'In progress', RESOLVED:'Resolved', REJECTED:'Not ours' };
+const ACTIVE = ['NEW','ACKNOWLEDGED','IN_PROGRESS'];
 const $ = id => document.getElementById(id);
-const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const ago = t => { const s = Date.now()/1000 - t; return s<60?'just now':s<3600?Math.floor(s/60)+'m ago':Math.floor(s/3600)+'h ago'; };
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ago = t => { const s = Date.now()/1000 - t; return s<60?'just now':s<3600?Math.floor(s/60)+'m ago':s<86400?Math.floor(s/3600)+'h ago':Math.floor(s/86400)+'d ago'; };
+const sevBadge = s => `<span class="badge ${s==='CRITICAL'?'c':s==='HIGH'?'h':s==='MODERATE'?'m':''}">${s}</span>`;
+const stBadge = s => `<span class="badge st-${s}">${STATUS_LABEL[s] || s}</span>`;
+
+const map = L.map('map').setView([8.9, 4.7], 8);
+L.tileLayer('https://{s}.basemap.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', { attribution:'&copy; OpenStreetMap &copy; CARTO', maxZoom:18 }).addTo(map);
+
+let me = null, departments = [];
+const incidents = new Map(), markers = new Map();
+const isAdmin = () => me && me.role === 'admin';
+// What matters to the viewer: their own assignment for a department, the whole incident for the command centre.
+const sevOf = i => isAdmin() ? i.urgency : (i.my_assignment?.severity || i.urgency);
+const statusOf = i => isAdmin() ? (i.needs_routing ? 'ROUTING' : i.status) : (i.my_assignment?.status || 'NEW');
 
 SAMPLES.forEach((s,i) => $('samples').add(new Option(s.slice(0,40)+'…', i)));
 $('samples').onchange = e => { if (e.target.value!=='') $('tx').value = SAMPLES[e.target.value]; };
 
+function setupFilters() {
+  const opts = isAdmin()
+    ? [['', 'Open'], ['ROUTING', 'Needs routing'], ['RESOLVED', 'Resolved'], ['ALL', 'Everything']]
+    : [['', 'Active'], ['NEW', 'New'], ['ACKNOWLEDGED', 'Acknowledged'], ['IN_PROGRESS', 'In progress'], ['RESOLVED', 'Resolved'], ['REJECTED', 'Not ours']];
+  $('fStatus').innerHTML = opts.map(([v,l]) => `<option value="${v}">${l}</option>`).join('');
+  $('fDept').innerHTML = '<option value="">All departments</option>' + departments.map(d => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
+}
+
+function visible(i) {
+  const st = $('fStatus').value, cat = $('fCat').value, dept = $('fDept').value;
+  if (cat && i.category !== cat) return false;
+  if (isAdmin()) {
+    if (dept && !i.assignments.some(a => a.department_id === dept)) return false;
+    if (st === 'ALL') return true;
+    if (st === 'ROUTING') return i.needs_routing;
+    if (st === 'RESOLVED') return i.status === 'RESOLVED';
+    return i.status === 'OPEN';
+  }
+  const s = statusOf(i);
+  return st ? s === st : ACTIVE.includes(s);
+}
+
 function upsert(inc, isNew) {
+  const prev = incidents.get(inc.id);
   incidents.set(inc.id, inc);
+  const sev = sevOf(inc);
   const r = 8 + Math.min(inc.report_count, 15) * 1.5;
-  const style = { radius:r, color:COLORS[inc.urgency], fillColor:COLORS[inc.urgency], fillOpacity: inc.status==='RESOLVED'?0.2:0.7, weight:2 };
+  const color = isAdmin() && inc.needs_routing ? '#a855f7' : COLORS[sev];
+  const style = { radius:r, color, fillColor:COLORS[sev], fillOpacity: visible(inc) ? 0.7 : 0.15, weight: inc.needs_routing ? 4 : 2 };
   let m = markers.get(inc.id);
   if (!m) { m = L.circleMarker([inc.lat, inc.lng], style).addTo(map); m.on('click', () => showDetail(inc.id)); markers.set(inc.id, m); }
   else m.setStyle(style).setRadius(r);
-  m.bindTooltip(`${ICON[inc.category]} ${esc(inc.summary)} (${inc.report_count})`);
-  if (inc.status === 'DISMISSED') { map.removeLayer(m); markers.delete(inc.id); }
-  if (isNew && inc.urgency === 'CRITICAL') {
-    $('toast').textContent = `🚨 CRITICAL: ${inc.summary} — ${inc.lga}`; $('toast').style.display='block';
-    setTimeout(() => $('toast').style.display='none', 5000);
+  m.bindTooltip(`${ICON[inc.category]} ${esc(inc.summary)} (${inc.report_count} call${inc.report_count>1?'s':''})`);
+  // Alert on new critical work for this viewer
+  const becameCritical = sev === 'CRITICAL' && (!prev || sevOf(prev) !== 'CRITICAL');
+  if (isNew && becameCritical && ACTIVE.concat(['OPEN']).includes(isAdmin() ? inc.status : statusOf(inc))) {
+    $('toast').textContent = `🚨 CRITICAL: ${inc.summary} — ${inc.landmark}, ${inc.lga}`; $('toast').style.display='block';
+    setTimeout(() => $('toast').style.display='none', 6000);
     map.flyTo([inc.lat, inc.lng], 11);
   }
-  render(inc.id);
+}
+
+function deptChips(i) {
+  if (!i.assignments.length) return '<span class="badge route">No department yet</span>';
+  return i.assignments.map(a => `<span class="badge st-${a.status}" title="${esc(a.department_name)}: ${STATUS_LABEL[a.status]}">${esc(a.department_id)}</span>`).join('');
 }
 
 function render(flashId) {
-  const cat = $('fCat').value, st = $('fStatus').value;
-  const items = [...incidents.values()].filter(i => i.status!=='DISMISSED' && (!cat||i.category===cat) && (st ? i.status===st : i.status!=='RESOLVED'))
-    .sort((a,b) => ({CRITICAL:3,HIGH:2,MODERATE:1,LOW:0}[b.urgency] - {CRITICAL:3,HIGH:2,MODERATE:1,LOW:0}[a.urgency]) || b.updated_at - a.updated_at);
-  $('list').innerHTML = items.map(i => `
-    <div class="card ${i.urgency} ${i.id===flashId?'flash':''}" onclick="showDetail(${i.id})">
-      <div class="top"><span>#${i.id} · ${esc(i.lga)} · ${esc(i.landmark)}</span><span>${ago(i.updated_at)}</span></div>
-      <div class="sum">${ICON[i.category]} ${esc(i.summary)}</div>
-      <span class="badge ${i.urgency==='CRITICAL'?'c':i.urgency==='HIGH'?'h':''}">${i.urgency}</span>
-      <span class="badge">${i.status}</span><span class="badge">📞 ${i.report_count}</span><span class="badge">trust ${i.trust_score}</span>
-    </div>`).join('') || '<div style="padding:16px;color:var(--muted)">No incidents yet. Submit a sample call above.</div>';
-  const all = [...incidents.values()].filter(i => i.status!=='DISMISSED');
-  $('sOpen').textContent = all.filter(i => i.status==='OPEN').length;
-  $('sCrit').textContent = all.filter(i => i.urgency==='CRITICAL' && i.status!=='RESOLVED').length;
-  $('sReports').textContent = all.reduce((a,i) => a+i.report_count, 0);
-  $('sLga').textContent = new Set(all.map(i => i.lga)).size;
+  const items = [...incidents.values()].filter(visible)
+    .sort((a,b) => (RANK[sevOf(b)] - RANK[sevOf(a)]) || b.updated_at - a.updated_at);
+  $('list').innerHTML = items.map(i => {
+    const mine = i.my_assignment;
+    return `<div class="card ${sevOf(i)} ${isAdmin() && i.needs_routing ? 'routing' : ''} ${i.id===flashId?'flash':''}" onclick="showDetail(${i.id})">
+      <div class="top"><span>#${i.id} · ${esc(i.landmark)}, ${esc(i.lga)}</span><span>${ago(i.updated_at)}</span></div>
+      <div class="sum">${ICON[i.category] || ''} ${esc(i.summary)}</div>
+      ${mine ? `<div class="task">➡️ ${esc(mine.action_required)}</div>` : ''}
+      ${sevBadge(sevOf(i))}${isAdmin() ? (i.needs_routing ? '<span class="badge route">Needs routing</span>' : `<span class="badge">${i.status}</span>`) : stBadge(statusOf(i))}
+      <span class="badge">📞 ${i.report_count}</span>
+      <div>${isAdmin() ? deptChips(i) : i.assignments.filter(a => a.department_id !== me.department_id).map(a => `<span class="badge st-${a.status}" title="${STATUS_LABEL[a.status]}">with ${esc(a.department_name)}</span>`).join('')}</div>
+    </div>`;
+  }).join('') || `<div style="padding:16px;color:var(--muted)">${isAdmin() ? 'No incidents match. Submit a sample call above.' : 'Nothing assigned to your department right now.'}</div>`;
+  const all = [...incidents.values()];
+  const stats = isAdmin() ? [
+      ['open', all.filter(i => i.status==='OPEN').length],
+      ['needs routing', all.filter(i => i.needs_routing).length, 'var(--route)'],
+      ['critical', all.filter(i => i.status==='OPEN' && i.urgency==='CRITICAL').length, 'var(--crit)'],
+      ['calls', all.reduce((a,i) => a+i.report_count, 0)]]
+    : [['new', all.filter(i => statusOf(i)==='NEW').length, 'var(--crit)'],
+       ['in progress', all.filter(i => ['ACKNOWLEDGED','IN_PROGRESS'].includes(statusOf(i))).length],
+       ['critical', all.filter(i => ACTIVE.includes(statusOf(i)) && sevOf(i)==='CRITICAL').length, 'var(--crit)'],
+       ['resolved', all.filter(i => statusOf(i)==='RESOLVED').length, 'var(--ok)']];
+  $('stats').innerHTML = stats.map(([l,n,c]) => `<div class="stat"><b${c?` style="color:${c}"`:''}>${n}</b>${l}</div>`).join('');
+  for (const [id, m] of markers) { const i = incidents.get(id); if (i) m.setStyle({ fillOpacity: visible(i) ? 0.7 : 0.15 }); }
 }
-$('fCat').onchange = $('fStatus').onchange = () => render();
+$('fCat').onchange = $('fStatus').onchange = $('fDept').onchange = () => render();
 
-async function showDetail(id) {
-  const d = await api(`/api/incidents/${id}`).then(r => r.json());
-  map.flyTo([d.lat, d.lng], 12);
+// ---------- detail panel ----------
+let openId = null;
+async function showDetail(id, fly = true) {
+  let d;
+  try { d = await api(`/api/incidents/${id}`).then(r => r.json()); } catch { return; }
+  openId = id;
+  if (fly) map.flyTo([d.lat, d.lng], 12);
+  const reports = `<h4>${d.reports.length} call(s)</h4>` + d.reports.map(r => `<div class="box"><div class="muted">${esc(r.channel)} · ${esc(r.caller)||'anonymous'} · ${esc(r.ticket.detected_language)} · ${ago(r.created_at)} · ${esc(r.engine)}</div>
+      <div>“${esc(r.transcript)}”</div><div class="muted">English: ${esc(r.ticket.english_translation)}</div></div>`).join('');
+  let body = '';
+  if (isAdmin()) {
+    body = `<h4>Departments</h4>` + (d.assignments.map(a => `<div class="box">
+        <div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(a.department_name)}</b><span>${sevBadge(a.severity)}${stBadge(a.status)}</span></div>
+        <div>${esc(a.action_required)}</div><div class="muted">Why: ${esc(a.reason)}${a.note ? ` · Note: ${esc(a.note)}` : ''}</div>
+        ${a.status==='REJECTED' ? `<div class="row"><button class="ghost" onclick="setAssignment(${a.id},'NEW')">Send back to ${esc(a.department_id)}</button></div>` : ''}
+      </div>`).join('') || '<div class="box">The AI didn\'t route this to any department. Route it below.</div>') + `
+      <h4>Route to another department</h4>
+      <div class="box">
+        <div class="row" style="margin:0"><select id="rDept">${departments.filter(x => x.active).map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</select>
+        <select id="rSev"><option>CRITICAL</option><option selected>HIGH</option><option>MODERATE</option><option>LOW</option></select></div>
+        <textarea id="rAction" rows="2" style="margin-top:6px" placeholder="What should they do?"></textarea>
+        <div class="row"><button onclick="routeTo(${d.id})">Route</button></div>
+      </div>
+      <h4>Whole incident</h4>
+      <div class="row">${d.status!=='RESOLVED' ? `<button class="ghost" onclick="setIncident(${d.id},'RESOLVED')">Mark resolved</button>` : `<button class="ghost" onclick="setIncident(${d.id},'OPEN')">Reopen</button>`}
+        <button class="ghost" onclick="setIncident(${d.id},'DISMISSED')">Dismiss (prank/duplicate)</button></div>`;
+  } else {
+    const a = d.my_assignment;
+    const others = d.assignments.filter(x => x.department_id !== me.department_id);
+    body = a ? `<h4>Your task</h4><div class="box mine">
+        <div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(a.department_name)}</b><span>${sevBadge(a.severity)}${stBadge(a.status)}</span></div>
+        <div style="margin:6px 0">${esc(a.action_required)}</div><div class="muted">Why you: ${esc(a.reason)}${a.note ? ` · Note: ${esc(a.note)}` : ''}</div>
+        <textarea id="aNote" rows="2" style="margin-top:8px" placeholder="Add a note (optional): who went, what you found…"></textarea>
+        <div class="row">
+          ${a.status==='NEW' ? `<button class="warn" onclick="setAssignment(${a.id},'ACKNOWLEDGED')">Acknowledge</button>` : ''}
+          ${['NEW','ACKNOWLEDGED'].includes(a.status) ? `<button onclick="setAssignment(${a.id},'IN_PROGRESS')">Start work</button>` : ''}
+          ${a.status!=='RESOLVED' ? `<button class="ok" onclick="setAssignment(${a.id},'RESOLVED')">Resolved</button>` : `<button class="ghost" onclick="setAssignment(${a.id},'IN_PROGRESS')">Reopen</button>`}
+          ${a.status!=='REJECTED' ? `<button class="ghost" onclick="rejectAssignment(${a.id})">Not our department</button>` : ''}
+        </div></div>` : '';
+    if (others.length) body += `<h4>Also working on this</h4><div class="box">${others.map(x => `<div>${esc(x.department_name)} ${stBadge(x.status)}</div>`).join('')}</div>`;
+  }
   $('detail').style.display = 'block';
   $('detail').innerHTML = `
-    <div style="display:flex;justify-content:space-between"><h3>${ICON[d.category]} #${d.id} ${esc(d.summary)}</h3><button class="ghost" onclick="$('detail').style.display='none'">✕</button></div>
-    <div class="muted">${d.urgency} · ${d.category} · ${esc(d.landmark)}, ${esc(d.lga)} LGA</div>
-    <div style="margin:8px 0;font-size:13px">➡️ <b>${esc(d.agency)}</b>${d.needs_verification?' <span class="badge">needs community verification</span>':''}</div>
-    <div class="row">${['DISPATCHED','RESOLVED','DISMISSED'].map(s => `<button class="ghost" onclick="setStatus(${d.id},'${s}')">${s}</button>`).join('')}</div>
-    <div class="muted" style="margin-top:10px">${d.reports.length} report(s)</div>
-    ${d.reports.map(r => `<div class="rep"><div class="muted">${r.channel} · ${esc(r.caller)||'anon'} · ${esc(r.ticket.detected_language)} · ${r.engine}</div>
-      <div>“${esc(r.transcript)}”</div><div class="muted">EN: ${esc(r.ticket.english_translation)}</div>
-      <div class="muted">🔊 Reply: ${esc(r.ticket.citizen_reply_audio_script)}</div></div>`).join('')}`;
+    <div style="display:flex;justify-content:space-between;gap:8px"><h3>${ICON[d.category]||''} #${d.id} ${esc(d.summary)}</h3><button class="ghost" onclick="closeDetail()" aria-label="Close">✕</button></div>
+    <div class="muted">${esc(d.landmark)}, ${esc(d.lga)} LGA · ${d.report_count} call(s) · trust ${d.trust_score} · <a style="color:var(--muted)" target="_blank" rel="noopener" href="https://maps.google.com/?q=${d.lat},${d.lng}">open in Maps</a>${d.needs_verification ? ' · needs community verification' : ''}</div>
+    ${body}${reports}`;
 }
-async function setStatus(id, s) {
-  const d = await api(`/api/incidents/${id}/status?status=${s}`, {method:'POST'}).then(r => r.json());
-  delete d.reports; upsert(d, false);
-  if (s === 'DISMISSED') $('detail').style.display = 'none'; else showDetail(id);
+function closeDetail() { $('detail').style.display='none'; openId = null; }
+
+async function setAssignment(id, status, note) {
+  const n = note ?? ($('aNote') ? $('aNote').value.trim() : '');
+  try {
+    const d = await api(`/api/assignments/${id}/status`, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ status, note: n || null }) }).then(r => r.json());
+    upsert(d, false); render(d.id); showDetail(d.id, false);
+  } catch (e) { if (!/unauthorized|forbidden/.test(e.message)) alert(e.message); }
+}
+function rejectAssignment(id) {
+  const why = prompt('Why is this not for your department? The command centre will re-route it.');
+  if (why !== null) setAssignment(id, 'REJECTED', why.trim() || 'Not our department');
+}
+async function routeTo(incId) {
+  const action = $('rAction').value.trim();
+  if (action.length < 3) { alert('Say what the department should do.'); return; }
+  try {
+    const d = await api(`/api/incidents/${incId}/assign`, { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ department_id: $('rDept').value, severity: $('rSev').value, action_required: action }) }).then(r => r.json());
+    upsert(d, false); render(d.id); showDetail(d.id, false);
+  } catch (e) { if (!/unauthorized|forbidden/.test(e.message)) alert(e.message); }
+}
+async function setIncident(incId, status) {
+  try {
+    const d = await api(`/api/incidents/${incId}/status?status=${status}`, { method:'POST' }).then(r => r.json());
+    if (status === 'DISMISSED') { incidents.delete(incId); const m = markers.get(incId); if (m) { map.removeLayer(m); markers.delete(incId); } closeDetail(); render(); }
+    else { upsert(d, false); render(d.id); showDetail(d.id, false); }
+  } catch (e) { if (!/unauthorized|forbidden/.test(e.message)) alert(e.message); }
 }
 
+// ---------- command centre: intake + departments ----------
 async function submit(text, caller='') {
   let r;
   try { r = await api('/api/report', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({transcript:text, channel:'web-demo', caller})}); }
   catch (e) { if (!/unauthorized|forbidden/.test(e.message)) alert('Error: ' + e.message); return; }
-  const d = await r.json(); upsert(d.incident, d.is_new);
+  const d = await r.json(); upsert(d.incident, d.is_new); render(d.incident.id);
 }
 $('send').onclick = async () => { const t = $('tx').value.trim(); if (!t) return; $('send').disabled = true; await submit(t); $('send').disabled = false; $('tx').value=''; };
 $('burst').onclick = async () => {
@@ -195,11 +335,25 @@ $('burst').onclick = async () => {
   $('burst').disabled = false;
 };
 
+function renderDepts() {
+  $('deptList').innerHTML = departments.map(d => `<div class="box"><b>${esc(d.name)}</b> <span class="muted">${esc(d.id)}${d.active ? '' : ' · inactive'}</span><div class="muted">${esc(d.handles)}</div></div>`).join('');
+}
+$('deptBtn').onclick = () => { renderDepts(); $('depts').hidden = false; };
+$('deptClose').onclick = () => { $('depts').hidden = true; };
+$('deptForm').onsubmit = async e => {
+  e.preventDefault(); $('deptErr').textContent = '';
+  try {
+    await api('/api/departments', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ id: $('dId').value.trim(), name: $('dName').value.trim(), handles: $('dHandles').value.trim() }) });
+    departments = await api('/api/departments').then(r => r.json());
+    setupFilters(); renderDepts(); e.target.reset(); $('deptErr').textContent = 'Added. New reports can now be routed to it.';
+  } catch (err) { if (!/unauthorized|forbidden/.test(err.message)) $('deptErr').textContent = err.message; }
+};
+
 // ---------- Auth (Supabase) ----------
 let sb = null, started = false, loaded = false;
 const timers = [];
 
-// Every API call carries the staff member's Supabase access token.
 async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   if (sb) {
@@ -208,8 +362,8 @@ async function api(path, opts = {}) {
   }
   const r = await fetch(path, { ...opts, headers });
   if (r.status === 401) { showLogin('Your session has ended. Sign in again.'); throw new Error('unauthorized'); }
-  if (r.status === 403) { showLogin('This account is not on the staff list. Ask an admin to add you.'); throw new Error('forbidden'); }
-  if (!r.ok) throw new Error(await r.text());
+  if (r.status === 403 && path === '/api/me') { showLogin((await r.json().catch(() => ({}))).detail || 'This account is not on the staff list.'); throw new Error('forbidden'); }
+  if (!r.ok) { const t = await r.text(); let m = t; try { m = JSON.parse(t).detail || t; } catch {} throw new Error(typeof m === 'string' ? m : JSON.stringify(m)); }
   return r;
 }
 
@@ -227,34 +381,46 @@ $('loginForm').onsubmit = async e => {
   $('password').value = '';
   start();
 };
-$('signout').onclick = async e => { e.preventDefault(); if (sb) await sb.auth.signOut(); showLogin(); };
+$('signout').onclick = async e => { e.preventDefault(); if (sb) await sb.auth.signOut(); location.reload(); };
 
 function loadScript(src) {
   return new Promise((ok, fail) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = fail; document.head.appendChild(s); });
 }
 
-// ---------- Live updates: Supabase Realtime when configured, otherwise polling ----------
 async function refresh() {
   const list = await api('/api/incidents').then(r => r.json());
-  list.forEach(i => upsert(i, loaded && !incidents.has(i.id)));
+  const seen = new Set(list.map(i => i.id));
+  for (const id of [...incidents.keys()]) if (!seen.has(id)) { incidents.delete(id); const m = markers.get(id); if (m) { map.removeLayer(m); markers.delete(id); } }
+  list.forEach(i => upsert(i, loaded && (!incidents.has(i.id) || sevOf(i) !== sevOf(incidents.get(i.id)))));
   loaded = true; render();
+  if (openId && $('detail').style.display !== 'none' && !document.activeElement?.closest('#detail')) showDetail(openId, false);
 }
+let refreshTimer = null;
+const refreshSoon = () => { clearTimeout(refreshTimer); refreshTimer = setTimeout(() => refresh().catch(() => {}), 400); };
 
 async function start() {
   if (started) return;
-  try { await refresh(); } catch { return; }  // 401/403 already showed the login screen
+  try { me = await api('/api/me').then(r => r.json()); } catch { return; }
+  departments = await api('/api/departments').then(r => r.json()).catch(() => []);
   started = true;
+  document.body.classList.toggle('admin', isAdmin());
+  $('deptName').textContent = '· ' + (me.department_name || '');
+  document.title = `Report Kwara · ${me.department_name || 'Dashboard'}`;
+  setupFilters();
+  try { await refresh(); } catch { started = false; return; }
   $('login').hidden = true;
   if (sb) {
-    const { data } = await sb.auth.getSession();
-    $('whoEmail').textContent = data.session?.user?.email || ''; $('who').style.display = '';
-    // RLS lets only signed-in staff receive these changes.
-    sb.channel('incidents').on('postgres_changes', { event: '*', schema: 'public', table: 'incidents' },
-      p => { if (p.new && p.new.id) upsert(normalize(p.new), p.eventType === 'INSERT'); }).subscribe();
-    timers.push(setInterval(() => refresh().catch(() => {}), 60000)); // safety net
+    $('whoEmail').textContent = me.email || ''; $('who').style.display = '';
+    // RLS sends each department only its own assignment changes; the API is then asked for the details.
+    sb.channel('work')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'incident_assignments' }, refreshSoon)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'incidents' }, refreshSoon)
+      .subscribe();
+    timers.push(setInterval(refreshSoon, 60000)); // safety net
   } else {
-    timers.push(setInterval(() => refresh().catch(() => {}), 4000));
+    timers.push(setInterval(refreshSoon, 4000));
   }
+  timers.push(setInterval(() => render(), 30000));
 }
 
 function stop() {
@@ -276,12 +442,9 @@ function stop() {
     showLogin(cfg.config_error || 'Sign-in is not configured on the server (SUPABASE_URL / SUPABASE_ANON_KEY).');
     $('loginBtn').disabled = true;
   } else {
-    start(); // local demo mode, no auth
+    start(); // local demo mode, no auth: you are the command centre
   }
 })();
-// Realtime rows carry ISO timestamps; the API returns epoch seconds.
-function normalize(i) { for (const k of ['created_at','updated_at']) if (typeof i[k] === 'string') i[k] = Date.parse(i[k]) / 1000; return i; }
-setInterval(() => render(), 30000);
 </script>
 </body>
 </html>
