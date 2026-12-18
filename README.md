@@ -39,6 +39,7 @@ Paste the string from Supabase **Connect → Transaction pooler** (port 6543) wh
 | Name | Where to get it |
 |---|---|
 | `GEMINI_API_KEY` | aistudio.google.com/apikey |
+| `GOOGLE_PLACE_API` (optional) | Google Cloud console: enable **Places API (New)**, create an API key restricted to it. Gives exact map pins for places callers name; without it the built-in Kwara landmark list is used |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` | Twilio Console home page, "Account Info" |
 | `TWILIO_PHONE_NUMBER` | your Twilio number, e.g. `+15551234567` |
 | `CRON_SECRET` | Supabase **Integrations → Vault** → `report_kwara_cron_secret` → reveal → copy |
@@ -72,6 +73,14 @@ Call the number, speak in Yoruba/Hausa/Igbo/Pidgin, and watch the incident appea
 - Gemini **understands** Yoruba, Hausa, Igbo and Pidgin well. Its **spoken** replies in Yoruba, Hausa and Igbo are less polished than in English: try a few calls, and change `GEMINI_TTS_VOICE` if you like another voice better. The SMS reply is always in the caller's language.
 - If Gemini is down, calls are still saved with the recording and shown to the command centre as "not processed: listen", never dropped. Typed reports fall back to a keyword engine.
 - Supabase's free plan pauses projects after a period of inactivity. For a real emergency line, use a paid plan.
+
+## Test it
+
+```bash
+bash scripts/e2e_test.sh
+```
+
+Runs a phone call, SMS, routing, duplicate merging, Google Places, escalation, department access rules and the cron on a throwaway database with Twilio, Gemini and Google faked: no keys, no cost.
 
 ## Run it locally
 
@@ -149,6 +158,8 @@ Twilio webhooks (signature-checked): `POST /voice/incoming`, `/voice/recorded`, 
 ## Files
 
 - `app/triage.py`: Gemini prompt, multi-department routing from text or call audio (only existing departments allowed), keyword fallback
+- `app/geocode.py`: Google Places lookup of the place a caller named, limited to Kwara State
+- `app/demo.py`: scripted demo callers for pitches (🎬 Demo in the command centre)
 - `app/voice.py`: Gemini text-to-speech for the greeting and replies, signed audio URLs
 - `app/channels.py`: Twilio SMS and recordings, WhatsApp, phone number normalisation
 - `app/main.py`: API, Twilio call/SMS flow, WhatsApp, escalation

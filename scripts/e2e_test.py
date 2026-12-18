@@ -1,0 +1,145 @@
+"""End-to-end test of Report Kwara: phone call, SMS, routing, dedup, Google Places, escalation, department scoping
+and cron, on a throwaway SQLite database with Twilio, Gemini and Google Places faked (no keys, no cost).
+
+    bash scripts/e2e_test.sh
+"""
+import base64, hashlib, hmac, re, sys, time
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import httpx
+from fastapi.testclient import TestClient
+
+import app.main as M
+from app import auth, channels, db, voice, triage
+
+results = []
+def check(name, cond, info=""):
+    results.append(bool(cond))
+    print(("PASS " if cond else "FAIL ") + name + (f"  [{info}]" if info and not cond else ""))
+
+c = TestClient(M.app)
+TOKEN = "test-auth-token"
+
+def tw(path, form, sign=True):
+    url = "http://testserver" + path
+    sig = base64.b64encode(hmac.new(TOKEN.encode(), (url + "".join(k + form[k] for k in sorted(form))).encode(), hashlib.sha1).digest()).decode()
+    return c.post(path, data=form, headers={"X-Twilio-Signature": sig} if sign else {})
+
+sms_out = []
+async def fake_sms(to, message):
+    sms_out.append((list(to), message)); return {"sent": len(to), "failed": []}
+channels.send_sms = fake_sms
+async def fake_fetch(sid): return b"ID3-fake-mp3"
+channels.fetch_recording = fake_fetch
+voice.tts = lambda text, style=None, timeout_ms=None: voice._wav(b"\x00\x00" * 800, 8000)
+
+deps = db.list_departments()
+def fake_audio(audio, mime, departments, timeout_ms=None):
+    text = "Iná ń jó ní ọjà Ipata, Ilorin. Fire at Ipata market, people trapped"
+    t = triage.rule_triage(text, departments)
+    t.citizen_reply_audio_script = "A ti gbọ́. Àwọn panápaná ń bọ̀. Ẹ jìnnà sí iná náà."
+    t.specific_landmark = "Ipata market"
+    return text, t, "gemini"
+M.triage_audio = fake_audio
+
+# Google Places: Ipata market resolves to a precise point in Ilorin East
+places_q = []
+def fake_post(url, json, timeout, headers):
+    places_q.append(json["textQuery"])
+    return httpx.Response(200, json={"places": [{"displayName": {"text": "Ipata Market"}, "formattedAddress": "Ipata, Ilorin",
+        "location": {"latitude": 8.5056, "longitude": 4.5604},
+        "addressComponents": [{"longText": "Ilorin East", "types": ["administrative_area_level_2"]},
+                              {"longText": "Kwara", "types": ["administrative_area_level_1"]}]}]})
+httpx.post = fake_post
+
+print("--- phone call ---")
+CA = "CA" + "a" * 32; RE = "RE" + "b" * 32
+check("fake (unsigned) call rejected", tw("/voice/incoming", {"CallSid": CA, "From": "+2348030000001"}, sign=False).status_code == 403)
+r = tw("/voice/incoming", {"CallSid": CA, "From": "+2348030000001"})
+check("call answered with greeting + recording", r.status_code == 200 and "<Record" in r.text and ("<Play>" in r.text or "<Say" in r.text))
+r = tw("/voice/recorded", {"CallSid": CA, "RecordingSid": RE, "RecordingDuration": "0"})
+check("silent caller told to call again", "did not hear" in r.text)
+r = tw("/voice/recorded", {"CallSid": CA, "RecordingSid": RE, "RecordingDuration": "12"})
+check("caller asked to hold, then processed", "Please hold" in r.text and f"/voice/process?rec={RE}" in r.text)
+r = tw(f"/voice/process?rec={RE}", {"CallSid": CA, "From": "+2348030000001"})
+m = re.search(r"<Play>([^<]+)</Play>", r.text)
+check("reply played in caller's language (Gemini voice)", r.status_code == 200 and m is not None, r.text[:200])
+reply_url = m.group(1).replace("&amp;", "&").replace("http://testserver", "")
+a = c.get(reply_url)
+check("reply audio served", a.status_code == 200 and a.headers["content-type"] == "audio/wav")
+check("tampered audio link refused", c.get(reply_url[:-3] + "zzz").status_code == 403)
+inc = c.get("/api/incidents").json()[0]
+check("incident created from the call", inc["category"] == "ACCIDENT_MEDICAL" and inc["urgency"] == "CRITICAL", str(inc)[:200])
+check("Google Places pin used (Ipata, Ilorin East)", abs(inc["lat"] - 8.5056) < 1e-6 and inc["lga"] == "Ilorin East",
+      f"{inc['lat']},{inc['lng']} {inc['lga']}")
+check("Places query was the place the caller named", places_q and places_q[0].startswith("Ipata market"), str(places_q))
+depts_on = sorted(x["department_id"] for x in inc["assignments"])
+check("routed to fire (+ ambulance)", "fire" in depts_on, str(depts_on))
+r = tw("/voice/status", {"CallSid": CA, "CallStatus": "completed", "From": "+2348030000001"})
+check("SMS of the reply sent at hang-up", r.status_code == 204 and sms_out and sms_out[-1][0] == ["+2348030000001"]
+      and "panápaná" in sms_out[-1][1], str(sms_out[-1:]))
+detail = c.get(f"/api/incidents/{inc['id']}").json()
+rep = detail["reports"][0]
+check("recording available to the command centre", rep.get("has_recording") is True)
+
+print("--- SMS ---")
+_real_triage = M.triage
+def gemini_like(text, departments, timeout_ms=None):  # Gemini extracts the place name; the keyword engine can't
+    t, e = _real_triage(text, departments, timeout_ms)
+    if "ipata" in text.lower():
+        t.specific_landmark = "Ipata market"
+    return t, "gemini"
+M.triage = gemini_like
+r = tw("/sms/incoming", {"From": "+2348030000002", "Body": "Armed robbers at Tanke junction now, they have guns"})
+check("SMS report answered in the same reply", r.status_code == 200 and "<Message>" in r.text)
+sec = [i for i in c.get("/api/incidents").json() if i["category"] == "SECURITY"]
+check("SMS became a police incident", sec and any(a["department_id"] == "police" for a in sec[0]["assignments"]))
+before = c.get(f"/api/incidents/{inc['id']}").json()["report_count"]
+r = tw("/sms/incoming", {"From": "+2348030000003", "Body": "Fire still burning at Ipata market Ilorin, smoke everywhere"})
+after = c.get(f"/api/incidents/{inc['id']}").json()["report_count"]
+check("second report of the same fire merged (dedup)", after == before + 1, f"{before}->{after}")
+
+print("--- command centre ---")
+r = c.post(f"/api/incidents/{inc['id']}/assign", json={"department_id": "sema", "severity": "HIGH", "action_required": "Relief materials for traders"})
+check("command centre routes to another department", r.status_code == 200 and any(a["department_id"] == "sema" for a in r.json()["assignments"]))
+check("unknown department refused", c.post(f"/api/incidents/{inc['id']}/assign", json={"department_id": "nasa", "severity": "LOW", "action_required": "xyz"}).status_code == 400)
+r = c.patch("/api/departments/fire", json={"alert_phone": "0803 123 4567"})
+check("duty phone saved in +234 format", r.status_code == 200 and r.json()["alert_phone"] == "+2348031234567", str(r.json())[:120])
+check("invalid duty phone refused", c.patch("/api/departments/fire", json={"alert_phone": "12"}).status_code == 422)
+
+print("--- escalation ---")
+with db.conn() as k:
+    k.execute("UPDATE incident_assignments SET new_since = now() - 400 WHERE department_id='fire'")
+sms_out.clear()
+import asyncio
+alerts = asyncio.run(M.run_escalations())
+fire1 = [x for x in alerts if x["department_id"] == "fire" and x["level"] == 1]
+check("fire duty phone texted after 3 min unacknowledged", fire1 and any("+2348031234567" in to for to, _ in sms_out), str(alerts))
+check("each alert sent once", not [x for x in asyncio.run(M.run_escalations()) if x["department_id"] == "fire" and x["level"] == 1])
+with db.conn() as k:
+    k.execute("UPDATE incident_assignments SET new_since = now() - 700 WHERE department_id='fire'")
+check("escalated to command centre after 10 min", any(x["department_id"] == "fire" and x["level"] == 2 for x in asyncio.run(M.run_escalations())))
+
+print("--- department view (fire service staff) ---")
+fire_staff = {"id": "u-fire", "email": "fire@test", "role": "agent", "department_id": "fire", "department_name": "Fire"}
+M.app.dependency_overrides[auth.require_staff] = lambda: fire_staff
+mine = c.get("/api/incidents").json()
+check("fire sees only incidents assigned to fire", mine and all(any(a["department_id"] == "fire" for a in i["assignments"]) for i in mine))
+check("fire cannot open the police-only incident", c.get(f"/api/incidents/{sec[0]['id']}").status_code == 404)
+d = c.get(f"/api/incidents/{inc['id']}").json()
+others = [a for a in d["assignments"] if a["department_id"] != "fire"]
+check("other departments' instructions hidden", others and all("action_required" not in a for a in others))
+my_a = next(a for a in d["assignments"] if a["department_id"] == "fire")
+check("fire acknowledges its task", c.post(f"/api/assignments/{my_a['id']}/status", json={"status": "ACKNOWLEDGED"}).status_code == 200)
+pol = next(a for a in db.get_incident(inc["id"])["assignments"] if a["department_id"] != "fire")
+check("fire cannot change another department's task", c.post(f"/api/assignments/{pol['id']}/status", json={"status": "RESOLVED"}).status_code == 404)
+check("only command centre can reset to NEW", c.post(f"/api/assignments/{my_a['id']}/status", json={"status": "NEW"}).status_code == 403)
+check("duty phones hidden from departments", all("alert_phone" not in x for x in c.get("/api/departments").json()))
+M.app.dependency_overrides.clear()
+
+print("--- cron ---")
+check("cron without secret refused", c.post("/api/cron/escalate").status_code == 401)
+check("cron with secret works", c.post("/api/cron/escalate", headers={"Authorization": "Bearer test-cron"}).status_code == 200)
+
+print(f"\n{sum(results)}/{len(results)} passed")
+sys.exit(0 if all(results) else 1)

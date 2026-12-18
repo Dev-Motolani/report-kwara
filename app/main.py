@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, Response  # noqa:
 from xml.sax.saxutils import escape as xml_escape  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
-from . import auth, channels, db  # noqa: E402
+from . import auth, channels, db, geocode  # noqa: E402
 from .kwara import locate  # noqa: E402
 from . import demo, voice  # noqa: E402
 from .triage import clean_assignments, triage, triage_audio  # noqa: E402
@@ -75,6 +75,14 @@ async def process_report(transcript: str, channel: str, caller: str = "", *, tic
     lat, lng, lga = locate(ticket.lga, ticket.specific_landmark, transcript)
     if ticket.lga != "Unknown":
         lga = ticket.lga
+    # Precise pin from Google Places for the place the caller named; the landmark list above is the fallback
+    place = (ticket.specific_landmark or "").strip()
+    if (geocode.enabled() and ticket.category != "SPAM_UNCLEAR"
+            and place.lower() not in ("", "unspecified", "unknown", "none")):
+        g = await asyncio.to_thread(geocode.lookup, place, ticket.lga, 2.0 if timeout_ms else 3.0)
+        if g:
+            lat, lng, lga = g["lat"], g["lng"], g["lga"] or lga
+            log.info("Located %r via Google Places: %s (%s)", place, g["name"], lga)
     incident, is_new, added = await asyncio.to_thread(
         db.upsert_incident, ticket, assignments, lat, lng, lga, channel, caller, transcript, engine,
         recording_sid, call_sid,
