@@ -8,6 +8,7 @@ import asyncio
 import logging
 import json
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
 
@@ -17,7 +18,7 @@ load_dotenv()
 
 from typing import Literal  # noqa: E402
 
-from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request  # noqa: E402
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, Query, Request  # noqa: E402
 from fastapi.responses import FileResponse, PlainTextResponse, Response  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
@@ -31,7 +32,28 @@ log = logging.getLogger("report_kwara")
 DASHBOARD = Path(__file__).resolve().parent / "dashboard.html"
 PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8000").rstrip("/")
 
-app = FastAPI(title="Report Kwara")
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    # On a long-running server (local, VPS) check escalations every 30 s by itself. Serverless hosts (Vercel)
+    # freeze between requests, so there an external scheduler calls /api/cron/escalate instead.
+    task = None
+    if not auth.ON_VERCEL and os.getenv("ESCALATION_LOOP", "1") != "0":
+        async def loop():
+            while True:
+                await asyncio.sleep(30)
+                try:
+                    await run_escalations()
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Escalation check failed: %s", type(e).__name__)
+        task = asyncio.create_task(loop())
+    yield
+    if task:
+        task.cancel()
+
+
+app = FastAPI(title="Report Kwara", lifespan=lifespan)
 db.init()
 
 
@@ -120,13 +142,28 @@ def me(staff: dict = Depends(auth.require_staff)):
 
 @app.get("/api/departments")
 def departments(staff: dict = Depends(auth.require_staff)):
-    return db.list_departments(active_only=False)
+    rows = db.list_departments(active_only=False)
+    if staff["role"] != "admin":  # duty numbers are for the command centre only
+        for r in rows:
+            r.pop("alert_phone", None)
+    return rows
+
+
+PHONES = r"^\s*(\+?\d{7,15})(\s*,\s*\+?\d{7,15})*\s*$"  # one or more numbers, comma-separated
 
 
 class NewDepartment(BaseModel):
     id: str = Field(pattern=r"^[a-z][a-z0-9_]{1,40}$")
     name: str = Field(min_length=3, max_length=120)
     handles: str = Field(min_length=10, max_length=600)
+    alert_phone: str | None = Field(default=None, pattern=PHONES)
+
+
+class DepartmentUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=3, max_length=120)
+    handles: str | None = Field(default=None, min_length=10, max_length=600)
+    active: bool | None = None
+    alert_phone: str | None = Field(default=None, pattern=PHONES + "|^$")  # "" clears it
 
 
 @app.post("/api/departments")
@@ -134,7 +171,83 @@ def onboard_department(body: NewDepartment, staff: dict = Depends(auth.require_a
     """Onboard a ministry/agency. The AI starts routing to it on the next report, using `handles`."""
     if any(d["id"] == body.id for d in db.list_departments(active_only=False)):
         raise HTTPException(409, "A department with this id already exists")
-    return db.add_department(body.id, body.name, body.handles)
+    return db.add_department(body.id, body.name, body.handles, (body.alert_phone or "").replace(" ", "") or None)
+
+
+@app.patch("/api/departments/{dept_id}")
+def edit_department(dept_id: str, body: DepartmentUpdate, staff: dict = Depends(auth.require_admin)):
+    """Command centre: change a department's description, duty phone(s) for escalation alerts, or deactivate it."""
+    fields = body.model_dump(exclude_unset=True)
+    if "alert_phone" in fields:
+        fields["alert_phone"] = (fields["alert_phone"] or "").replace(" ", "") or None
+    d = db.update_department(dept_id, fields)
+    if not d:
+        raise HTTPException(404, "Department not found")
+    return d
+
+
+# ---------- escalation: CRITICAL/HIGH work nobody has acknowledged ----------
+def _minutes(env: str, default: str) -> tuple[float, float]:
+    try:
+        a, b = (float(x) for x in os.getenv(env, default).split(","))
+        return a, b
+    except ValueError:
+        log.warning("%s must be two numbers of minutes, e.g. %s", env, default)
+        a, b = (float(x) for x in default.split(","))
+        return a, b
+
+
+# (minutes until the department's duty phones are alerted, minutes until the command centre is alerted too)
+ESCALATION = {"CRITICAL": _minutes("ESCALATE_CRITICAL_MIN", "3,10"), "HIGH": _minutes("ESCALATE_HIGH_MIN", "15,45")}
+SMS_DASHBOARD = PUBLIC_URL if PUBLIC_URL.startswith("https://") else ""
+
+
+def _alert_text(a: dict, level: int, minutes: float) -> str:
+    where = ", ".join(x for x in (a["landmark"], a["lga"]) if x)
+    m = f"{minutes:g} min"
+    if level == 1:
+        text = (f"REPORT KWARA {a['severity']} #{a['incident_id']} not acknowledged after {m}: {a['summary']} at {where}. "
+                f"Task: {a['action_required']}")
+    else:
+        text = (f"ESCALATED: {a['department_name']} has not acknowledged {a['severity']} #{a['incident_id']} "
+                f"after {m}: {a['summary']} at {where}.")
+    text = text if len(text) <= 300 else text[:297] + "..."
+    return text + (f" {SMS_DASHBOARD}" if SMS_DASHBOARD else "")
+
+
+async def run_escalations() -> list[dict]:
+    """Alert by SMS for unacknowledged CRITICAL/HIGH assignments. Safe to run often and concurrently:
+    each alert is claimed in the database before it is sent, so it goes out at most once per level."""
+    sent = []
+    for severity, (t1, t2) in ESCALATION.items():
+        for level, minutes in ((2, t2), (1, t1)):  # level 2 first so a late run sends one combined alert
+            for a in db.due_for_escalation(severity, level, minutes):
+                if not db.mark_escalated(a["id"], level):
+                    continue  # another run got it
+                to = db.department_alert_phones(a["department_id"])
+                if level == 2:
+                    to = list(dict.fromkeys(to + db.command_centre_phones()))
+                ok = True
+                if to:
+                    try:
+                        await channels.send_sms(to, _alert_text(a, level, minutes))
+                    except Exception as e:  # noqa: BLE001 - the dashboard still shows it as overdue
+                        ok = False
+                        log.warning("Escalation SMS failed for assignment %s: %s", a["id"], type(e).__name__)
+                else:
+                    log.warning("No duty phone for %s; escalation of assignment %s is dashboard-only",
+                                a["department_id"], a["id"])
+                sent.append({"assignment_id": a["id"], "incident_id": a["incident_id"], "department_id": a["department_id"],
+                             "level": level, "recipients": len(to), "sms_ok": ok and bool(to)})
+    return sent
+
+
+@app.api_route("/api/cron/escalate", methods=["GET", "POST"])
+async def cron_escalate(authorization: str = Header("")):
+    """Called every minute by a scheduler (Supabase pg_cron, Vercel Cron, cron-job.org) with
+    `Authorization: Bearer <CRON_SECRET>`."""
+    auth.verify_cron(authorization)
+    return {"alerts": await run_escalations()}
 
 
 @app.get("/api/incidents")

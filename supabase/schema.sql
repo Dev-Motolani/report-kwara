@@ -11,6 +11,8 @@ create table if not exists public.departments (
   active boolean not null default true,
   created_at timestamptz not null default now()
 );
+-- internal duty/on-call number(s) for escalation SMS (comma-separated). Not a public line.
+alter table public.departments add column if not exists alert_phone text;
 
 -- ---------- incidents: one per real-world event (duplicate calls merge into it) ----------
 create table if not exists public.incidents (
@@ -64,6 +66,11 @@ create table if not exists public.incident_assignments (
   unique (incident_id, department_id)
 );
 create index if not exists assignments_dept_idx on public.incident_assignments (department_id, status);
+-- escalation: timer starts when an assignment becomes NEW; level 1 = department alerted, 2 = command centre too
+alter table public.incident_assignments add column if not exists new_since timestamptz not null default now();
+alter table public.incident_assignments add column if not exists escalation_level int not null default 0;
+alter table public.incident_assignments add column if not exists escalated_at timestamptz;
+create index if not exists assignments_escalation_idx on public.incident_assignments (status, severity, escalation_level, new_since);
 
 -- ---------- staff: who may sign in, and which department they belong to ----------
 -- role 'admin' = State Command Centre (sees everything, re-routes). role 'agent' = one department only.
@@ -74,6 +81,7 @@ create table if not exists public.staff (
 );
 alter table public.staff add column if not exists department_id text references public.departments(id);
 alter table public.staff add column if not exists email text;
+alter table public.staff add column if not exists phone text;  -- optional: receives escalation SMS
 update public.staff set role = 'admin' where role not in ('admin', 'agent');  -- earlier 'dispatcher' rows
 alter table public.staff drop constraint if exists staff_role_check;
 alter table public.staff add constraint staff_role_check check (role in ('admin', 'agent'));

@@ -33,7 +33,7 @@ ACTIVE_ASSIGNMENT = ("NEW", "ACKNOWLEDGED", "IN_PROGRESS")
 INCIDENT_COLS = ("id, created_at, updated_at, category, urgency, lga, landmark, summary, "
                  "lat, lng, report_count, trust_score, status, needs_verification")
 ASSIGNMENT_COLS = ("a.id, a.incident_id, a.department_id, d.name AS department_name, a.severity, "
-                   "a.action_required, a.reason, a.status, a.note, a.created_at, a.updated_at")
+                   "a.action_required, a.reason, a.status, a.note, a.created_at, a.updated_at, a.escalation_level")
 
 # Seeded on first start when the departments table is empty. Admins add more through the API.
 # "handles" is what the AI reads to decide where a report goes, so keep it specific.
@@ -118,7 +118,7 @@ def _row(r) -> dict:
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS departments (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, handles TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
-    created_at REAL DEFAULT (now())
+    alert_phone TEXT, created_at REAL DEFAULT (now())
 );
 CREATE TABLE IF NOT EXISTS incidents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -140,13 +140,20 @@ CREATE TABLE IF NOT EXISTS incident_assignments (
     severity TEXT NOT NULL, action_required TEXT, reason TEXT,
     status TEXT NOT NULL DEFAULT 'NEW', note TEXT,
     created_at REAL, updated_at REAL, updated_by TEXT,
+    new_since REAL, escalation_level INTEGER NOT NULL DEFAULT 0, escalated_at REAL,
     UNIQUE (incident_id, department_id)
 );
 CREATE TABLE IF NOT EXISTS staff (
     user_id TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'agent',
-    department_id TEXT REFERENCES departments(id), email TEXT, created_at REAL
+    department_id TEXT REFERENCES departments(id), email TEXT, phone TEXT, created_at REAL
 );
 """
+
+SQLITE_ADDED_COLUMNS = [
+    ("departments", "alert_phone TEXT"), ("staff", "phone TEXT"),
+    ("incident_assignments", "new_since REAL"), ("incident_assignments", "escalation_level INTEGER NOT NULL DEFAULT 0"),
+    ("incident_assignments", "escalated_at REAL"),
+]
 
 
 def init():
@@ -157,6 +164,9 @@ def init():
         with conn() as c:
             if not USE_PG:
                 c.executescript(SQLITE_SCHEMA)
+                for table, col in SQLITE_ADDED_COLUMNS:
+                    if col.split()[0] not in [r["name"] for r in c.execute(f"PRAGMA table_info({table})")]:
+                        c.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
             if _x(c, "SELECT count(*) AS n FROM departments").fetchone()["n"] == 0:
                 for d in DEFAULT_DEPARTMENTS:
                     _x(c, "INSERT INTO departments (id, name, handles) VALUES (%s,%s,%s) ON CONFLICT (id) DO NOTHING", d)
@@ -168,15 +178,27 @@ def init():
 # ---------- departments & staff ----------
 def list_departments(active_only=True) -> list[dict]:
     with conn() as c:
-        q = "SELECT id, name, handles, active FROM departments" + (" WHERE active" if USE_PG and active_only else
+        q = "SELECT id, name, handles, active, alert_phone FROM departments" + (" WHERE active" if USE_PG and active_only else
                                                                   " WHERE active=1" if active_only else "")
         return [_row(r) for r in _x(c, q + " ORDER BY id").fetchall()]
 
 
-def add_department(dept_id: str, name: str, handles: str) -> dict:
+def add_department(dept_id: str, name: str, handles: str, alert_phone: str | None = None) -> dict:
     with conn() as c:
-        _x(c, "INSERT INTO departments (id, name, handles) VALUES (%s,%s,%s)", (dept_id, name, handles))
-        return _row(_x(c, "SELECT id, name, handles, active FROM departments WHERE id=%s", (dept_id,)).fetchone())
+        _x(c, "INSERT INTO departments (id, name, handles, alert_phone) VALUES (%s,%s,%s,%s)",
+           (dept_id, name, handles, alert_phone))
+        return _row(_x(c, "SELECT id, name, handles, active, alert_phone FROM departments WHERE id=%s",
+                       (dept_id,)).fetchone())
+
+
+def update_department(dept_id: str, fields: dict) -> dict | None:
+    allowed = {k: v for k, v in fields.items() if k in ("name", "handles", "active", "alert_phone")}
+    with conn() as c:
+        if allowed:
+            sets = ", ".join(f"{k}=%s" for k in allowed)
+            _x(c, f"UPDATE departments SET {sets} WHERE id=%s", (*allowed.values(), dept_id))
+        r = _x(c, "SELECT id, name, handles, active, alert_phone FROM departments WHERE id=%s", (dept_id,)).fetchone()
+        return _row(r) if r else None
 
 
 def get_staff(user_id: str) -> dict | None:
@@ -220,15 +242,20 @@ def _upsert_assignment(c, incident_id, a) -> bool:
              (incident_id, a["department_id"])).fetchone()
     if cur is None:
         _x(c, """INSERT INTO incident_assignments
-                 (incident_id, department_id, severity, action_required, reason, status, created_at, updated_at)
-                 VALUES (%s,%s,%s,%s,%s,'NEW',now(),now())""",
+                 (incident_id, department_id, severity, action_required, reason, status, created_at, updated_at, new_since)
+                 VALUES (%s,%s,%s,%s,%s,'NEW',now(),now(),now())""",
            (incident_id, a["department_id"], a["severity"], a["action_required"], a["reason"]))
         return True
     if SEVERITY_RANK[a["severity"]] > SEVERITY_RANK[cur["severity"]]:
         # escalated: newer, more serious instructions replace the old ones; a closed assignment reopens
-        status = "NEW" if cur["status"] in ("RESOLVED", "REJECTED") else cur["status"]
-        _x(c, """UPDATE incident_assignments SET severity=%s, action_required=%s, reason=%s, status=%s, updated_at=now()
-                 WHERE id=%s""", (a["severity"], a["action_required"], a["reason"], status, cur["id"]))
+        reopen = cur["status"] in ("RESOLVED", "REJECTED")
+        _x(c, """UPDATE incident_assignments SET severity=%s, action_required=%s, reason=%s, updated_at=now()
+                 WHERE id=%s""", (a["severity"], a["action_required"], a["reason"], cur["id"]))
+        if reopen:  # closed work comes back: a fresh escalation clock
+            _x(c, """UPDATE incident_assignments SET status='NEW', new_since=now(), escalation_level=0, escalated_at=NULL
+                     WHERE id=%s""", (cur["id"],))
+        elif cur["status"] == "NEW":  # still unacknowledged: keep the clock, apply the stricter deadlines afresh
+            _x(c, "UPDATE incident_assignments SET escalation_level=0, escalated_at=NULL WHERE id=%s", (cur["id"],))
     return False
 
 
@@ -334,6 +361,9 @@ def update_assignment(assignment_id: int, status: str, note: str | None, user_id
         inc_id = _x(c, "SELECT incident_id FROM incident_assignments WHERE id=%s", (assignment_id,)).fetchone()["incident_id"]
         _x(c, """UPDATE incident_assignments SET status=%s, note=COALESCE(%s, note), updated_by=%s, updated_at=now()
                  WHERE id=%s""", (status, note, str(user_id), assignment_id))
+        if status == "NEW":  # sent back to the department: start the escalation clock again
+            _x(c, """UPDATE incident_assignments SET new_since=now(), escalation_level=0, escalated_at=NULL
+                     WHERE id=%s""", (assignment_id,))
         statuses = [r["status"] for r in _x(c, "SELECT status FROM incident_assignments WHERE incident_id=%s",
                                             (inc_id,)).fetchall()]
         done = statuses and all(s in ("RESOLVED", "REJECTED") for s in statuses) and "RESOLVED" in statuses
@@ -360,3 +390,50 @@ def department_has_incident(department_id: str, inc_id: int) -> bool:
     with conn() as c:
         return _x(c, "SELECT 1 FROM incident_assignments WHERE incident_id=%s AND department_id=%s",
                   (inc_id, department_id)).fetchone() is not None
+
+
+# ---------- escalation ----------
+def due_for_escalation(severity: str, level: int, minutes: float) -> list[dict]:
+    """NEW assignments of this severity, on open incidents, unacknowledged for `minutes`, not yet at `level`."""
+    age = ("a.new_since < now() - make_interval(secs => %s)" if USE_PG else "a.new_since < now() - %s")
+    with conn() as c:
+        rows = _x(c, f"""SELECT a.id, a.incident_id, a.department_id, d.name AS department_name, a.severity,
+                                a.action_required, i.summary, i.landmark, i.lga
+                         FROM incident_assignments a
+                         JOIN incidents i ON i.id = a.incident_id
+                         JOIN departments d ON d.id = a.department_id
+                         WHERE a.status = 'NEW' AND i.status = 'OPEN' AND a.severity = %s
+                           AND a.escalation_level < %s AND {age}
+                         ORDER BY a.new_since LIMIT 200""", (severity, level, minutes * 60)).fetchall()
+        return [_row(r) for r in rows]
+
+
+def mark_escalated(assignment_id: int, level: int) -> bool:
+    """Claim the escalation so overlapping scheduler runs never send the same alert twice."""
+    with conn() as c:
+        r = _x(c, """UPDATE incident_assignments SET escalation_level=%s, escalated_at=now()
+                     WHERE id=%s AND status='NEW' AND escalation_level < %s RETURNING id""",
+               (level, assignment_id, level)).fetchone()
+        return r is not None
+
+
+def _split_phones(*values) -> list[str]:
+    out = []
+    for v in values:
+        for p in (v or "").split(","):
+            p = p.strip()
+            if p and p not in out:
+                out.append(p)
+    return out
+
+
+def department_alert_phones(department_id: str) -> list[str]:
+    with conn() as c:
+        d = _x(c, "SELECT alert_phone FROM departments WHERE id=%s", (department_id,)).fetchone()
+        staff = _x(c, "SELECT phone FROM staff WHERE department_id=%s AND phone IS NOT NULL", (department_id,)).fetchall()
+        return _split_phones(d["alert_phone"] if d else None, *[s["phone"] for s in staff])
+
+
+def command_centre_phones() -> list[str]:
+    with conn() as c:
+        return _split_phones(*[s["phone"] for s in _x(c, "SELECT phone FROM staff WHERE role='admin' AND phone IS NOT NULL").fetchall()])

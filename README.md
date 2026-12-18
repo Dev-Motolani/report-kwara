@@ -49,6 +49,12 @@ Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy fo
 
   This is enforced twice: in the API, and in database row-level security, which also covers Realtime.
 
+### Escalation alerts (nothing critical sits unseen)
+If a department hasn't acknowledged a **CRITICAL** assignment within **3 minutes**, its duty phone(s) get an SMS. After **10 minutes**, the command centre gets one too. For **HIGH** assignments the deadlines are 15 and 45 minutes. You can change them with `ESCALATE_CRITICAL_MIN` / `ESCALATE_HIGH_MIN`. Each alert is sent at most once per level, even if several checks run at the same time.
+- **Duty phones**: in **Departments**, enter each department's on-call number(s). Staff can also get alerts if a phone is added to their `staff.phone`. These numbers are internal; citizens only ever use the one public line.
+- **On the dashboard**: overdue work shows a flashing ⏰ badge. Click **🔔 Turn on alerts** to get a sound and a desktop notification whenever new critical work arrives.
+- **Scheduler**: locally, the app checks every 30 s by itself. On Vercel, something must call `/api/cron/escalate` every minute with `Authorization: Bearer <CRON_SECRET>`. The free option is Supabase pg_cron: fill in and run [`supabase/escalation_cron.sql`](supabase/escalation_cron.sql). Vercel Cron also works, but only on the Pro plan; Hobby runs cron jobs once a day.
+
 ### Adding staff
 1. In Supabase, go to **Authentication → Providers → Email** and turn **off** "Allow new users to sign up".
 2. Under **Authentication → Users → Add user**, create the person's account.
@@ -61,6 +67,9 @@ Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy fo
    -- a State Command Centre user
    insert into public.staff (user_id, role, email)
    select id, 'admin', email from auth.users where email = 'you@example.com';
+
+   -- optional: a personal number for escalation SMS
+   update public.staff set phone = '+2348031234567' where email = 'you@example.com';
    ```
 
 ### Security
@@ -88,6 +97,8 @@ All `/api/*` routes except `/api/config` need `Authorization: Bearer <Supabase a
 | GET | `/api/departments` / POST `/api/departments` | List departments / onboard one (command centre) |
 | GET | `/api/incidents` | Your department's incidents; everything for the command centre (`?department=` filter) |
 | GET | `/api/incidents/{id}` | Incident, its departments and every merged call |
+| PATCH | `/api/departments/{id}` | Command centre: edit a department (description, duty phones, active) |
+| GET/POST | `/api/cron/escalate` | Scheduler only (`Authorization: Bearer <CRON_SECRET>`): send overdue alerts |
 | POST | `/api/assignments/{id}/status` | `{"status": "ACKNOWLEDGED", "note": "..."}`: a department updates its own part |
 | POST | `/api/incidents/{id}/assign` | Command centre: route to another department |
 | POST | `/api/incidents/{id}/status?status=DISMISSED` | Command centre: OPEN, RESOLVED or DISMISSED for the whole incident |
@@ -109,4 +120,3 @@ All `/api/*` routes except `/api/config` need `Authorization: Bearer <Supabase a
 - Ignore repeated WhatsApp webhook deliveries by tracking message IDs.
 - Use YarnGPT or pre-recorded native audio for spoken replies in Yoruba, Nupe and Hausa.
 - Let callers hold a back-and-forth voice conversation (follow-up questions in their language) instead of one recording.
-- Optional per-department alerts (push, SMS or email) when a CRITICAL assignment arrives and isn't acknowledged within N minutes.

@@ -44,6 +44,7 @@
   .badge { display:inline-block; font-size:10px; padding:1px 6px; border-radius:10px; background:var(--line); margin:2px 4px 2px 0; }
   .badge.c { background:var(--crit); } .badge.h { background:var(--high); color:#111; } .badge.m { background:var(--mod); }
   .badge.route { background:var(--route); }
+  .badge.late { background:#dc2626; animation:pulse 1.2s infinite; }
   .st-NEW { background:#be123c; } .st-ACKNOWLEDGED { background:#a16207; } .st-IN_PROGRESS { background:#1d4ed8; }
   .st-RESOLVED { background:#15803d; } .st-REJECTED { background:#52525b; text-decoration:line-through; }
   #detail { position:fixed; inset:auto 16px 16px auto; width:min(480px, calc(100vw - 32px)); max-height:78vh; overflow:auto; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; z-index:1000; display:none; box-shadow:0 10px 40px #0008; }
@@ -74,6 +75,7 @@
   <span id="deptName"></span>
   <span style="font-size:12px;color:var(--muted)"><span class="live"></span>Live</span>
   <div class="stats" id="stats"></div>
+  <button class="ghost" id="alertBtn" title="Sound and desktop notification when critical work arrives">🔔 Turn on alerts</button>
   <button class="ghost admin-only" id="deptBtn">Departments</button>
   <span id="who" style="font-size:12px;color:var(--muted);display:none"><span id="whoEmail"></span> · <a href="#" id="signout" style="color:var(--muted)">Sign out</a></span>
 </header>
@@ -92,13 +94,14 @@
 <div id="depts" class="overlay" hidden>
   <div class="panel">
     <div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0">Departments</h3><button class="ghost" id="deptClose">✕</button></div>
-    <p class="muted" style="margin:0">The AI routes each report using these descriptions. A department you add starts receiving reports immediately.</p>
+    <p class="muted" style="margin:0">The AI routes each report using these descriptions. A department you add starts receiving reports immediately. If CRITICAL work sits unacknowledged, its duty phone(s) get an SMS.</p>
     <div id="deptList"></div>
     <h4 style="margin:8px 0 0">Onboard a department</h4>
     <form id="deptForm" style="padding:0;border:0;background:none;width:100%">
       <label>ID (lowercase, e.g. agriculture)<input type="text" id="dId" required pattern="[a-z][a-z0-9_]{1,40}"></label>
       <label>Name<input type="text" id="dName" required minlength="3"></label>
       <label>What it handles (the AI reads this)<textarea id="dHandles" required minlength="10" rows="3"></textarea></label>
+      <label>Duty phone(s) for overdue alerts (optional, comma-separated)<input type="text" id="dPhone" placeholder="+2348031234567, +2348051234567"></label>
       <button type="submit">Add department</button>
       <p id="deptErr" class="muted" role="alert"></p>
     </form>
@@ -149,6 +152,10 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const ago = t => { const s = Date.now()/1000 - t; return s<60?'just now':s<3600?Math.floor(s/60)+'m ago':s<86400?Math.floor(s/3600)+'h ago':Math.floor(s/86400)+'d ago'; };
 const sevBadge = s => `<span class="badge ${s==='CRITICAL'?'c':s==='HIGH'?'h':s==='MODERATE'?'m':''}">${s}</span>`;
 const stBadge = s => `<span class="badge st-${s}">${STATUS_LABEL[s] || s}</span>`;
+// escalation_level: 1 = department's duty phones alerted, 2 = command centre alerted too
+const lateBadge = a => a && a.status === 'NEW' && a.escalation_level > 0
+  ? `<span class="badge late" title="Not acknowledged in time; duty phones were sent an SMS">⏰ ${a.escalation_level > 1 ? 'Escalated' : 'Overdue'}</span>` : '';
+const anyLate = i => i.assignments.some(a => a.status === 'NEW' && a.escalation_level > 0);
 
 const map = L.map('map').setView([8.9, 4.7], 8);
 L.tileLayer('https://{s}.basemap.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', { attribution:'&copy; OpenStreetMap &copy; CARTO', maxZoom:18 }).addTo(map);
@@ -185,6 +192,30 @@ function visible(i) {
   return st ? s === st : ACTIVE.includes(s);
 }
 
+// ---------- alerts: sound + desktop notification (browsers need a click to allow these) ----------
+let audio = null;
+function beep() {
+  if (!audio) return;
+  [0, 0.35, 0.7].forEach(t => { const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = 880; o.connect(g); g.connect(audio.destination);
+    g.gain.setValueAtTime(0.25, audio.currentTime + t); g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + t + 0.3);
+    o.start(audio.currentTime + t); o.stop(audio.currentTime + t + 0.3); });
+}
+function alertUser(title, body, inc) {
+  beep();
+  if (window.Notification && Notification.permission === 'granted' && document.hidden) {
+    const n = new Notification(title, { body, tag: 'rk-' + inc.id, requireInteraction: true });
+    n.onclick = () => { window.focus(); showDetail(inc.id); n.close(); };
+  }
+}
+$('alertBtn').onclick = async () => {
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  await audio.resume();
+  if (window.Notification && Notification.permission === 'default') await Notification.requestPermission();
+  $('alertBtn').textContent = window.Notification && Notification.permission === 'granted' ? '🔔 Alerts on' : '🔔 Sound on';
+  beep();
+};
+
 function upsert(inc, isNew) {
   const prev = incidents.get(inc.id);
   incidents.set(inc.id, inc);
@@ -200,6 +231,7 @@ function upsert(inc, isNew) {
   const becameCritical = sev === 'CRITICAL' && (!prev || sevOf(prev) !== 'CRITICAL');
   if (isNew && becameCritical && ACTIVE.concat(['OPEN']).includes(isAdmin() ? inc.status : statusOf(inc))) {
     $('toast').textContent = `🚨 CRITICAL: ${inc.summary} — ${inc.landmark}, ${inc.lga}`; $('toast').style.display='block';
+    alertUser('🚨 CRITICAL: ' + inc.summary, `${inc.landmark}, ${inc.lga}` + (inc.my_assignment ? ` — ${inc.my_assignment.action_required}` : ''), inc);
     setTimeout(() => $('toast').style.display='none', 6000);
     map.flyTo([inc.lat, inc.lng], 11);
   }
@@ -207,7 +239,7 @@ function upsert(inc, isNew) {
 
 function deptChips(i) {
   if (!i.assignments.length) return '<span class="badge route">No department yet</span>';
-  return i.assignments.map(a => `<span class="badge st-${a.status}" title="${esc(a.department_name)}: ${STATUS_LABEL[a.status]}">${esc(a.department_id)}</span>`).join('');
+  return i.assignments.map(a => `<span class="badge st-${a.status}" title="${esc(a.department_name)}: ${STATUS_LABEL[a.status]}">${esc(a.department_id)}${a.status === 'NEW' && a.escalation_level > 0 ? ' ⏰' : ''}</span>`).join('');
 }
 
 function render(flashId) {
@@ -220,7 +252,7 @@ function render(flashId) {
       <div class="sum">${ICON[i.category] || ''} ${esc(i.summary)}</div>
       ${mine ? `<div class="task">➡️ ${esc(mine.action_required)}</div>` : ''}
       ${sevBadge(sevOf(i))}${isAdmin() ? (i.needs_routing ? '<span class="badge route">Needs routing</span>' : `<span class="badge">${i.status}</span>`) : stBadge(statusOf(i))}
-      <span class="badge">📞 ${i.report_count}</span>
+      <span class="badge">📞 ${i.report_count}</span>${isAdmin() ? (anyLate(i) ? '<span class="badge late">⏰ Unacknowledged</span>' : '') : lateBadge(mine)}
       <div>${isAdmin() ? deptChips(i) : i.assignments.filter(a => a.department_id !== me.department_id).map(a => `<span class="badge st-${a.status}" title="${STATUS_LABEL[a.status]}">with ${esc(a.department_name)}</span>`).join('')}</div>
     </div>`;
   }).join('') || `<div style="padding:16px;color:var(--muted)">${isAdmin() ? 'No incidents match. Submit a sample call above.' : 'Nothing assigned to your department right now.'}</div>`;
@@ -228,6 +260,7 @@ function render(flashId) {
   const stats = isAdmin() ? [
       ['open', all.filter(i => i.status==='OPEN').length],
       ['needs routing', all.filter(i => i.needs_routing).length, 'var(--route)'],
+      ['unacknowledged', all.filter(i => i.status==='OPEN' && anyLate(i)).length, 'var(--crit)'],
       ['critical', all.filter(i => i.status==='OPEN' && i.urgency==='CRITICAL').length, 'var(--crit)'],
       ['calls', all.reduce((a,i) => a+i.report_count, 0)]]
     : [['new', all.filter(i => statusOf(i)==='NEW').length, 'var(--crit)'],
@@ -251,7 +284,7 @@ async function showDetail(id, fly = true) {
   let body = '';
   if (isAdmin()) {
     body = `<h4>Departments</h4>` + (d.assignments.map(a => `<div class="box">
-        <div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(a.department_name)}</b><span>${sevBadge(a.severity)}${stBadge(a.status)}</span></div>
+        <div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(a.department_name)}</b><span>${sevBadge(a.severity)}${stBadge(a.status)}${lateBadge(a)}</span></div>
         <div>${esc(a.action_required)}</div><div class="muted">Why: ${esc(a.reason)}${a.note ? ` · Note: ${esc(a.note)}` : ''}</div>
         ${a.status==='REJECTED' ? `<div class="row"><button class="ghost" onclick="setAssignment(${a.id},'NEW')">Send back to ${esc(a.department_id)}</button></div>` : ''}
       </div>`).join('') || '<div class="box">The AI didn\'t route this to any department. Route it below.</div>') + `
@@ -269,7 +302,7 @@ async function showDetail(id, fly = true) {
     const a = d.my_assignment;
     const others = d.assignments.filter(x => x.department_id !== me.department_id);
     body = a ? `<h4>Your task</h4><div class="box mine">
-        <div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(a.department_name)}</b><span>${sevBadge(a.severity)}${stBadge(a.status)}</span></div>
+        <div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(a.department_name)}</b><span>${sevBadge(a.severity)}${stBadge(a.status)}${lateBadge(a)}</span></div>
         <div style="margin:6px 0">${esc(a.action_required)}</div><div class="muted">Why you: ${esc(a.reason)}${a.note ? ` · Note: ${esc(a.note)}` : ''}</div>
         <textarea id="aNote" rows="2" style="margin-top:8px" placeholder="Add a note (optional): who went, what you found…"></textarea>
         <div class="row">
@@ -336,7 +369,15 @@ $('burst').onclick = async () => {
 };
 
 function renderDepts() {
-  $('deptList').innerHTML = departments.map(d => `<div class="box"><b>${esc(d.name)}</b> <span class="muted">${esc(d.id)}${d.active ? '' : ' · inactive'}</span><div class="muted">${esc(d.handles)}</div></div>`).join('');
+  $('deptList').innerHTML = departments.map(d => `<div class="box"><b>${esc(d.name)}</b> <span class="muted">${esc(d.id)}${d.active ? '' : ' · inactive'}</span><div class="muted">${esc(d.handles)}</div>
+    <div class="row"><input type="text" id="ph-${esc(d.id)}" value="${esc(d.alert_phone || '')}" placeholder="Duty phone(s) for overdue alerts" style="flex:1;min-width:0">
+    <button class="ghost" onclick="savePhone('${esc(d.id)}')">Save</button></div></div>`).join('');
+}
+async function savePhone(id) {
+  try {
+    await api(`/api/departments/${id}`, { method:'PATCH', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ alert_phone: $('ph-' + id).value.trim() }) });
+    departments = await api('/api/departments').then(r => r.json()); renderDepts(); $('deptErr').textContent = 'Duty phone saved.';
+  } catch (e) { if (!/unauthorized|forbidden/.test(e.message)) $('deptErr').textContent = /pattern|string_pattern/.test(e.message) ? 'Phone numbers must be digits, e.g. +2348031234567, separated by commas.' : e.message; }
 }
 $('deptBtn').onclick = () => { renderDepts(); $('depts').hidden = false; };
 $('deptClose').onclick = () => { $('depts').hidden = true; };
@@ -344,7 +385,7 @@ $('deptForm').onsubmit = async e => {
   e.preventDefault(); $('deptErr').textContent = '';
   try {
     await api('/api/departments', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ id: $('dId').value.trim(), name: $('dName').value.trim(), handles: $('dHandles').value.trim() }) });
+      body: JSON.stringify({ id: $('dId').value.trim(), name: $('dName').value.trim(), handles: $('dHandles').value.trim(), alert_phone: $('dPhone').value.trim() || null }) });
     departments = await api('/api/departments').then(r => r.json());
     setupFilters(); renderDepts(); e.target.reset(); $('deptErr').textContent = 'Added. New reports can now be routed to it.';
   } catch (err) { if (!/unauthorized|forbidden/.test(err.message)) $('deptErr').textContent = err.message; }

@@ -150,3 +150,14 @@ def verify_at_key(key: str):
         return
     if not hmac.compare_digest(key, secret):
         raise HTTPException(401, "Bad key")
+
+
+def verify_cron(authorization: str):
+    """Scheduler calls carry `Authorization: Bearer <CRON_SECRET>` (Vercel Cron sends this automatically)."""
+    secret = os.getenv("CRON_SECRET", "")
+    if not secret:
+        if ON_VERCEL:
+            raise HTTPException(503, "CRON_SECRET not configured")
+        return
+    if not hmac.compare_digest(authorization, f"Bearer {secret}"):
+        raise HTTPException(401, "Bad cron secret")
