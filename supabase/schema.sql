@@ -154,3 +154,19 @@ exception when duplicate_object then null; end $$;
 do $$ begin
   alter publication supabase_realtime add table public.incident_assignments;
 exception when duplicate_object then null; end $$;
+
+-- Scheduled demo callers (pitches). Server-only, like reports and staff: RLS on, no policies, no browser grants.
+create table if not exists public.demo_calls (
+  id bigint generated always as identity primary key,
+  run_at timestamptz not null,
+  label text, language text, channel text,
+  transcript text not null,
+  status text not null default 'PENDING' check (status in ('PENDING','RUNNING','DONE','FAILED','CANCELLED')),
+  incident_id bigint references public.incidents(id) on delete set null,
+  error text, created_by text,
+  created_at timestamptz not null default now(), claimed_at timestamptz, done_at timestamptz
+);
+create index if not exists demo_calls_due_idx on public.demo_calls (run_at) where status = 'PENDING';
+create index if not exists demo_calls_incident_idx on public.demo_calls (incident_id);
+alter table public.demo_calls enable row level security;
+revoke all on public.demo_calls from anon, authenticated;

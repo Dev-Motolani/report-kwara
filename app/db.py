@@ -147,6 +147,11 @@ CREATE TABLE IF NOT EXISTS staff (
     user_id TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'agent',
     department_id TEXT REFERENCES departments(id), email TEXT, phone TEXT, created_at REAL
 );
+CREATE TABLE IF NOT EXISTS demo_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, run_at REAL NOT NULL, label TEXT, language TEXT, channel TEXT,
+    transcript TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', incident_id INTEGER, error TEXT,
+    created_by TEXT, created_at REAL DEFAULT (now()), claimed_at REAL, done_at REAL
+);
 """
 
 SQLITE_ADDED_COLUMNS = [
@@ -468,3 +473,81 @@ def department_alert_phones(department_id: str) -> list[str]:
 def command_centre_phones() -> list[str]:
     with conn() as c:
         return _split_phones(*[s["phone"] for s in _x(c, "SELECT phone FROM staff WHERE role='admin' AND phone IS NOT NULL").fetchall()])
+
+
+# ---------- scheduled demo callers (pitches) ----------
+DEMO_COLS = "id, run_at, label, language, channel, transcript, status, incident_id, error, created_at, done_at"
+DEMO_STUCK_S = 180  # a call claimed but not finished after this long (function killed) is marked failed
+
+
+def _times(r) -> dict:
+    d = dict(r)
+    for k, v in d.items():
+        if isinstance(v, datetime):
+            d[k] = v.timestamp()
+    return d
+
+
+def add_demo_calls(items: list[dict], user_id: str) -> int:
+    """items: [{run_at (unix seconds), label, language, channel, transcript}]"""
+    run_at = "to_timestamp(%s)" if USE_PG else "%s"
+    with conn() as c:
+        for it in items:
+            _x(c, f"""INSERT INTO demo_calls (run_at, label, language, channel, transcript, created_by)
+                      VALUES ({run_at},%s,%s,%s,%s,%s)""",
+               (it["run_at"], it["label"], it["language"], it["channel"], it["transcript"], str(user_id)))
+    return len(items)
+
+
+def list_demo_calls(limit: int = 80) -> list[dict]:
+    with conn() as c:
+        rows = _x(c, f"SELECT {DEMO_COLS} FROM demo_calls ORDER BY run_at DESC, id DESC LIMIT %s", (limit,)).fetchall()
+        return [_times(r) for r in rows]
+
+
+def claim_due_demo_calls(limit: int = 5) -> list[dict]:
+    """Take due calls for processing. Each is claimed once, even if the cron and a dashboard run at the same time."""
+    stuck = "claimed_at < now() - make_interval(secs => %s)" if USE_PG else "claimed_at < now() - %s"
+    lock = " FOR UPDATE SKIP LOCKED" if USE_PG else ""
+    with conn() as c:
+        _x(c, f"""UPDATE demo_calls SET status='FAILED', error='Timed out while processing', done_at=now()
+                  WHERE status='RUNNING' AND {stuck}""", (DEMO_STUCK_S,))
+        rows = _x(c, f"""UPDATE demo_calls SET status='RUNNING', claimed_at=now()
+                         WHERE id IN (SELECT id FROM demo_calls WHERE status='PENDING' AND run_at <= now()
+                                      ORDER BY run_at, id LIMIT %s{lock})
+                         RETURNING {DEMO_COLS}""", (limit,)).fetchall()
+        return sorted((_times(r) for r in rows), key=lambda r: (r["run_at"], r["id"]))
+
+
+def finish_demo_call(call_id: int, incident_id: int | None, error: str | None = None):
+    with conn() as c:
+        _x(c, "UPDATE demo_calls SET status=%s, incident_id=%s, error=%s, done_at=now() WHERE id=%s",
+           ("FAILED" if error else "DONE", incident_id, error, call_id))
+
+
+def cancel_demo_calls(call_id: int | None = None) -> int:
+    with conn() as c:
+        if call_id is None:
+            cur = _x(c, "UPDATE demo_calls SET status='CANCELLED', done_at=now() WHERE status='PENDING'")
+        else:
+            cur = _x(c, "UPDATE demo_calls SET status='CANCELLED', done_at=now() WHERE status='PENDING' AND id=%s",
+                     (call_id,))
+        return cur.rowcount
+
+
+def clear_demo(caller: str) -> int:
+    """Delete incidents that only demo callers reported (real reports are never touched), and the demo history.
+    Assignments and reports go with their incident (ON DELETE CASCADE)."""
+    with conn() as c:
+        ids = [r["id"] for r in _x(c, """SELECT i.id FROM incidents i
+                                          WHERE EXISTS (SELECT 1 FROM reports r WHERE r.incident_id=i.id AND r.caller=%s)
+                                            AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.incident_id=i.id
+                                                            AND (r.caller IS NULL OR r.caller<>%s))""",
+                                       (caller, caller)).fetchall()]
+        if ids:
+            if not USE_PG:  # SQLite doesn't enforce the cascade unless foreign keys are switched on
+                _x(c, f"DELETE FROM incident_assignments WHERE incident_id IN ({_in(ids)})", ids)
+                _x(c, f"DELETE FROM reports WHERE incident_id IN ({_in(ids)})", ids)
+            _x(c, f"DELETE FROM incidents WHERE id IN ({_in(ids)})", ids)
+        _x(c, "DELETE FROM demo_calls WHERE status <> 'PENDING' AND status <> 'RUNNING'")
+        return len(ids)

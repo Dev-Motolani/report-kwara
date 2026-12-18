@@ -9,6 +9,7 @@ import logging
 import json
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 from . import auth, channels, db  # noqa: E402
 from .kwara import locate  # noqa: E402
-from . import voice  # noqa: E402
+from . import demo, voice  # noqa: E402
 from .triage import clean_assignments, triage, triage_audio  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -46,9 +47,10 @@ async def lifespan(_app):
             while True:
                 await asyncio.sleep(30)
                 try:
+                    await run_due_demo_calls()
                     await run_escalations()
                 except Exception as e:  # noqa: BLE001
-                    log.warning("Escalation check failed: %s", type(e).__name__)
+                    log.warning("Scheduled check failed: %s", type(e).__name__)
         task = asyncio.create_task(loop())
     yield
     if task:
@@ -268,7 +270,100 @@ async def cron_escalate(authorization: str = Header("")):
     """Called every minute by a scheduler (Supabase pg_cron, Vercel Cron, cron-job.org) with
     `Authorization: Bearer <CRON_SECRET>`."""
     auth.verify_cron(authorization)
-    return {"alerts": await run_escalations()}
+    demo_calls = await run_due_demo_calls()  # scheduled demo callers keep arriving even with no dashboard open
+    return {"alerts": await run_escalations(), "demo": demo_calls}
+
+
+# ---------- scheduled demo callers (pitches) ----------
+DEMO_MAX = 30
+DEMO_CHANNELS = ("voice", "sms", "whatsapp")
+
+
+async def run_due_demo_calls(limit: int = 3) -> list[dict]:
+    """Deliver demo calls whose time has come, through the real pipeline. Sequential, in schedule order, so a
+    second caller about the same emergency merges into the first caller's incident as a real one would.
+    Called by Supabase Cron every 30 s and every 10 s by an open command-centre dashboard."""
+    calls = await asyncio.to_thread(db.claim_due_demo_calls, limit)
+    if not calls:
+        return []
+    departments = await asyncio.to_thread(db.list_departments)
+    done = []
+    for call in calls:
+        try:
+            res = await process_report(call["transcript"], call["channel"] or "voice", demo.DEMO_CALLER,
+                                       departments=departments, timeout_ms=20_000)
+            await asyncio.to_thread(db.finish_demo_call, call["id"], res["incident"]["id"])
+            done.append({"id": call["id"], "incident_id": res["incident"]["id"], "merged": not res["is_new"],
+                         "engine": res["engine"]})
+        except Exception as e:  # noqa: BLE001 - one failed call must not stop the rest of the demo
+            log.exception("Demo call %s failed", call["id"])
+            await asyncio.to_thread(db.finish_demo_call, call["id"], None, type(e).__name__)
+            done.append({"id": call["id"], "error": type(e).__name__})
+    return done
+
+
+class DemoCustom(BaseModel):
+    transcript: str = Field(min_length=3, max_length=2000)
+    language: str = Field("", max_length=40)
+    channel: Literal["voice", "sms", "whatsapp"] = "voice"
+
+
+class DemoSchedule(BaseModel):
+    scenario_ids: list[str] = []
+    custom: list[DemoCustom] = []
+    start_at: float | None = None  # unix seconds; None = now
+    gap_seconds: int = Field(45, ge=0, le=3600)
+
+
+@app.get("/api/demo")
+def demo_state(staff: dict = Depends(auth.require_admin)):
+    return {"scenarios": demo.as_dicts(), "calls": db.list_demo_calls(), "now": time.time()}
+
+
+@app.post("/api/demo/schedule")
+async def demo_schedule(body: DemoSchedule, staff: dict = Depends(auth.require_admin)):
+    unknown = [i for i in body.scenario_ids if i not in demo.SCENARIO_BY_ID]
+    if unknown:
+        raise HTTPException(422, f"Unknown scenario: {unknown[0]}")
+    picked = [demo.SCENARIO_BY_ID[i] for i in body.scenario_ids]
+    calls = ([{"label": label, "language": lang, "channel": ch, "transcript": text} for _, label, lang, ch, text in picked]
+             + [{"label": "Custom: " + c.transcript.strip()[:40], "language": c.language.strip() or "Any",
+                 "channel": c.channel, "transcript": c.transcript.strip()} for c in body.custom])
+    if not calls:
+        raise HTTPException(422, "Pick at least one caller")
+    if len(calls) > DEMO_MAX:
+        raise HTTPException(422, f"At most {DEMO_MAX} callers at a time")
+    now = time.time()
+    start = max(body.start_at or now, now)
+    if start > now + 7 * 86400:
+        raise HTTPException(422, "Schedule demos within the next 7 days")
+    for i, c in enumerate(calls):
+        c["run_at"] = start + i * body.gap_seconds
+    await asyncio.to_thread(db.add_demo_calls, calls, staff["id"])
+    first = await run_due_demo_calls(1) if start <= now + 1 else []  # "now" means now, not at the next cron run
+    return {"scheduled": len(calls), "first_at": start, "last_at": calls[-1]["run_at"], "processed": first}
+
+
+@app.post("/api/demo/run-due")
+async def demo_run_due(staff: dict = Depends(auth.require_admin)):
+    return {"processed": await run_due_demo_calls()}
+
+
+@app.post("/api/demo/cancel")
+def demo_cancel_all(staff: dict = Depends(auth.require_admin)):
+    return {"cancelled": db.cancel_demo_calls()}
+
+
+@app.post("/api/demo/{call_id}/cancel")
+def demo_cancel(call_id: int, staff: dict = Depends(auth.require_admin)):
+    return {"cancelled": db.cancel_demo_calls(call_id)}
+
+
+@app.post("/api/demo/clear")
+def demo_clear(staff: dict = Depends(auth.require_admin)):
+    """Before the real pitch: remove incidents that only demo callers reported, and the demo history.
+    Calls still scheduled are kept (cancel them separately)."""
+    return {"incidents_removed": db.clear_demo(demo.DEMO_CALLER)}
 
 
 @app.get("/api/incidents")

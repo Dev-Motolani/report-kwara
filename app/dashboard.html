@@ -32,6 +32,14 @@
   button.ghost, select { background:var(--bg); border:1px solid var(--line); color:var(--text); }
   button.ok { background:#15803d; } button.warn { background:#b45309; } button.danger { background:#b91c1c; }
   button:disabled { opacity:.5; cursor:default; }
+  /* Native select arrows sit flush against the edge; draw our own chevron with room around it */
+  select { -webkit-appearance:none; -moz-appearance:none; appearance:none; padding:6px 34px 6px 10px; min-height:32px;
+           background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%238b949e' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+           background-repeat:no-repeat; background-position:right 12px center; background-size:12px 12px;
+           text-overflow:ellipsis; white-space:nowrap; overflow:hidden; }
+  select:hover { border-color:#3b4a5c; }
+  select:focus-visible, button:focus-visible { outline:2px solid #1f6feb; outline-offset:1px; }
+  select option { background:var(--panel); color:var(--text); }
   .filters { padding:8px 12px; border-bottom:1px solid var(--line); display:flex; gap:6px; flex-wrap:wrap; }
   #list { overflow-y:auto; flex:1; }
   .card { padding:10px 12px; border-bottom:1px solid var(--line); cursor:pointer; border-left:4px solid var(--low); }
@@ -67,6 +75,21 @@
   #setpw input { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:9px; font:inherit; }
   #depts { background:#0f1720e6; }
   #depts .panel { width:min(560px, 100%); max-height:90vh; overflow:auto; }
+  #demo { background:#0f1720e6; }
+  #demo .panel { width:min(640px, 100%); max-height:92vh; overflow:auto; }
+  #demo h4 { margin:6px 0 0; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .scen { display:flex; gap:10px; align-items:flex-start; padding:8px 10px; border:1px solid var(--line); border-radius:8px; cursor:pointer; flex-direction:row; color:var(--text); }
+  .scen:hover { background:#1b2836; }
+  .scen input { margin-top:3px; accent-color:#1f6feb; }
+  .scen .t { font-size:12px; color:var(--muted); margin-top:2px; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+  .scens { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+  @media (max-width: 640px) { .scens { grid-template-columns:1fr; } }
+  .qrow { display:flex; gap:8px; align-items:center; padding:7px 0; border-bottom:1px solid var(--line); font-size:13px; }
+  .qrow .when { width:92px; flex:none; font-variant-numeric:tabular-nums; color:var(--muted); font-size:12px; }
+  .qrow .what { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .dq-PENDING { background:#334155; } .dq-RUNNING { background:#1d4ed8; animation:pulse 1.2s infinite; }
+  .dq-DONE { background:#15803d; } .dq-FAILED { background:#b91c1c; } .dq-CANCELLED { background:#52525b; }
+  .linkbtn { background:none; border:0; color:#58a6ff; padding:0; cursor:pointer; font-size:12px; }
   #toast { position:fixed; top:64px; left:50%; transform:translateX(-50%); background:var(--crit); color:white; padding:10px 18px; border-radius:8px; font-weight:600; display:none; z-index:2000; max-width:calc(100vw - 32px); }
   .admin-only { display:none; } body.admin .admin-only { display:revert; } body.admin .sim.admin-only { display:block; }
   @media (max-width: 800px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows: 40vh minmax(0,1fr); } aside { border-left:0; } }
@@ -79,6 +102,7 @@
   <span style="font-size:12px;color:var(--muted)"><span class="live"></span>Live</span>
   <div class="stats" id="stats"></div>
   <button class="ghost" id="alertBtn" title="Sound and desktop notification when critical work arrives">🔔 Turn on alerts</button>
+  <button class="ghost admin-only" id="demoBtn" title="Schedule scripted callers for a pitch or rehearsal">🎬 Demo</button>
   <button class="ghost admin-only" id="deptBtn">Departments</button>
   <span id="who" style="font-size:12px;color:var(--muted);display:none"><span id="whoEmail"></span> · <a href="#" id="signout" style="color:var(--muted)">Sign out</a></span>
 </header>
@@ -120,6 +144,37 @@
       <button type="submit">Add department</button>
       <p id="deptErr" class="muted" role="alert"></p>
     </form>
+  </div>
+</div>
+
+<div id="demo" class="overlay" hidden>
+  <div class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0">🎬 Demo callers</h3><button class="ghost" id="demoClose" aria-label="Close">✕</button></div>
+    <p class="muted" style="margin:0">Scripted callers go through the real system: Gemini understands them, routes them to departments and pins them on the map, on schedule, even if this page is closed. They are labelled <b>Demo caller</b>. Critical ones nobody acknowledges will text duty phones, like real calls.</p>
+    <div style="display:flex;justify-content:space-between;align-items:baseline"><h4>Callers</h4>
+      <span class="muted"><button class="linkbtn" id="demoAll">Select all</button> · <button class="linkbtn" id="demoNone">None</button></span></div>
+    <div class="scens" id="demoScen"></div>
+    <label>Your own caller (optional)<textarea id="demoCustom" rows="2" placeholder="Type what the caller says, in any language…"></textarea></label>
+    <div class="row" style="margin-top:0">
+      <select id="demoCustomCh" aria-label="Channel for your own caller"><option value="voice">📞 Phone call</option><option value="sms">💬 SMS</option><option value="whatsapp">🟢 WhatsApp</option></select>
+    </div>
+    <h4>When</h4>
+    <div class="row" style="margin-top:0">
+      <select id="demoStart" aria-label="Start">
+        <option value="0">Start now</option><option value="60">Start in 1 minute</option><option value="120" selected>Start in 2 minutes</option>
+        <option value="300">Start in 5 minutes</option><option value="600">Start in 10 minutes</option><option value="at">Start at a set time…</option>
+      </select>
+      <input type="datetime-local" id="demoAt" hidden style="background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font:inherit;font-size:13px;color-scheme:dark">
+      <select id="demoGap" aria-label="Time between callers">
+        <option value="15">15 s apart</option><option value="30">30 s apart</option><option value="45" selected>45 s apart</option>
+        <option value="60">1 min apart</option><option value="120">2 min apart</option><option value="300">5 min apart</option>
+      </select>
+    </div>
+    <button id="demoGo">Schedule callers</button>
+    <p id="demoMsg" class="muted" role="status" style="margin:0;min-height:1em"></p>
+    <div style="display:flex;justify-content:space-between;align-items:baseline"><h4>Schedule</h4>
+      <span class="row" style="margin:0"><button class="ghost" id="demoCancel">Cancel upcoming</button><button class="danger" id="demoClear" title="Remove incidents created only by demo callers">Clear demo incidents</button></span></div>
+    <div id="demoQueue"><p class="muted">Nothing scheduled yet.</p></div>
   </div>
 </div>
 
@@ -421,6 +476,109 @@ async function savePhone(id) {
   } catch (e) { if (!/unauthorized|forbidden/.test(e.message)) $('deptErr').textContent = /pattern|string_pattern/.test(e.message) ? 'Phone numbers must be digits, e.g. +2348031234567, separated by commas.' : e.message; }
 }
 $('deptBtn').onclick = () => { renderDepts(); $('depts').hidden = false; };
+
+// ---------- demo callers (command centre) ----------
+let demoState = null, demoSkew = 0, demoBusy = false;
+const CH_ICON = { voice: '📞', sms: '💬', whatsapp: '🟢', web: '🖥️' };
+const serverNow = () => Date.now() / 1000 + demoSkew;
+const fmtIn = s => { s = Math.round(s); if (s <= 0) return 'due'; const m = Math.floor(s / 60), r = s % 60; return m ? `in ${m}m ${String(r).padStart(2,'0')}s` : `in ${r}s`; };
+const fmtClock = t => new Date((t - demoSkew) * 1000).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit', second:'2-digit' });
+const DQ_LABEL = { PENDING:'Scheduled', RUNNING:'Calling…', DONE:'Delivered', FAILED:'Failed', CANCELLED:'Cancelled' };
+
+async function loadDemo() {
+  demoState = await api('/api/demo').then(r => r.json());
+  demoSkew = demoState.now - Date.now() / 1000;
+  if (!$('demoScen').children.length) {
+    $('demoScen').innerHTML = demoState.scenarios.map(s => `<label class="scen" title="${esc(s.transcript)}">
+      <input type="checkbox" value="${esc(s.id)}" ${s.id === 'prank_en' ? '' : 'checked'}>
+      <span><b>${esc(s.label)}</b> <span class="badge">${esc(s.language)}</span> ${CH_ICON[s.channel] || ''}
+      <div class="t">“${esc(s.transcript)}”</div></span></label>`).join('');
+    $('demoScen').onchange = demoCount;
+    demoCount();
+  }
+  renderDemoQueue();
+}
+function demoPicked() { return [...$('demoScen').querySelectorAll('input:checked')].map(i => i.value); }
+function demoCount() {
+  const n = demoPicked().length + ($('demoCustom').value.trim() ? 1 : 0);
+  $('demoGo').textContent = n ? `Schedule ${n} caller${n > 1 ? 's' : ''}` : 'Pick at least one caller';
+  $('demoGo').disabled = !n;
+}
+function renderDemoQueue() {
+  const calls = (demoState?.calls || []).slice().sort((a, b) => a.run_at - b.run_at || a.id - b.id);
+  if (!calls.length) { $('demoQueue').innerHTML = '<p class="muted">Nothing scheduled yet.</p>'; return; }
+  const now = serverNow();
+  $('demoQueue').innerHTML = calls.map(c => `<div class="qrow">
+    <span class="when" title="${esc(fmtClock(c.run_at))}">${c.status === 'PENDING' ? fmtIn(c.run_at - now) : esc(fmtClock(c.done_at || c.run_at))}</span>
+    <span class="what" title="${esc(c.transcript)}">${CH_ICON[c.channel] || ''} ${esc(c.label)} <span class="muted">· ${esc(c.language || '')}</span></span>
+    <span class="badge dq-${esc(c.status)}" title="${esc(c.error || '')}">${DQ_LABEL[c.status] || esc(c.status)}</span>
+    ${c.status === 'DONE' && c.incident_id ? `<button class="linkbtn" data-open="${c.incident_id}">#${c.incident_id}</button>` : ''}
+    ${c.status === 'PENDING' ? `<button class="linkbtn" data-cancel="${c.id}" aria-label="Cancel this call">Cancel</button>` : ''}
+  </div>`).join('');
+}
+$('demoQueue').onclick = async e => {
+  const open = e.target.dataset.open, cancel = e.target.dataset.cancel;
+  if (open) { $('demo').hidden = true; showDetail(+open); const inc = incidents.get(+open); if (inc) map.setView([inc.lat, inc.lng], 11); }
+  if (cancel) { await api(`/api/demo/${cancel}/cancel`, { method: 'POST' }); loadDemo(); }
+};
+$('demoCustom').oninput = demoCount;
+$('demoAll').onclick = () => { $('demoScen').querySelectorAll('input').forEach(i => i.checked = true); demoCount(); };
+$('demoNone').onclick = () => { $('demoScen').querySelectorAll('input').forEach(i => i.checked = false); demoCount(); };
+$('demoStart').onchange = () => {
+  const at = $('demoStart').value === 'at';
+  $('demoAt').hidden = !at;
+  if (at && !$('demoAt').value) {
+    const d = new Date(Date.now() + 15 * 60000); d.setSeconds(0, 0);
+    $('demoAt').value = new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  }
+};
+$('demoBtn').onclick = () => { $('demo').hidden = false; $('demoMsg').textContent = ''; loadDemo().catch(e => $('demoMsg').textContent = e.message); };
+$('demoClose').onclick = () => { $('demo').hidden = true; };
+$('demoGo').onclick = async () => {
+  const startSel = $('demoStart').value;
+  let start_at;
+  if (startSel === 'at') {
+    if (!$('demoAt').value) { $('demoMsg').textContent = 'Pick a date and time.'; return; }
+    start_at = new Date($('demoAt').value).getTime() / 1000 + demoSkew;
+    if (start_at < serverNow() - 30) { $('demoMsg').textContent = 'That time has already passed.'; return; }
+  } else start_at = serverNow() + Number(startSel);
+  const custom = $('demoCustom').value.trim();
+  $('demoGo').disabled = true; $('demoMsg').textContent = startSel === '0' ? 'Scheduling… the first caller is coming through now.' : 'Scheduling…';
+  try {
+    const r = await api('/api/demo/schedule', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scenario_ids: demoPicked(), custom: custom ? [{ transcript: custom, channel: $('demoCustomCh').value }] : [],
+                             start_at, gap_seconds: Number($('demoGap').value) }) }).then(r => r.json());
+    $('demoMsg').textContent = `${r.scheduled} caller${r.scheduled > 1 ? 's' : ''} scheduled: first at ${fmtClock(r.first_at)}, last at ${fmtClock(r.last_at)}.`;
+    $('demoCustom').value = '';
+    if (r.processed?.length) refreshSoon();
+  } catch (e) { $('demoMsg').textContent = e.message; }
+  demoCount(); loadDemo().catch(() => {});
+};
+$('demoCancel').onclick = async () => {
+  const r = await api('/api/demo/cancel', { method: 'POST' }).then(r => r.json());
+  $('demoMsg').textContent = `${r.cancelled} upcoming call${r.cancelled === 1 ? '' : 's'} cancelled.`; loadDemo();
+};
+$('demoClear').onclick = async () => {
+  if (!confirm('Delete every incident that only demo callers reported, and the demo history? Real reports are not touched. Upcoming demo calls stay scheduled.')) return;
+  const r = await api('/api/demo/clear', { method: 'POST' }).then(r => r.json());
+  $('demoMsg').textContent = `${r.incidents_removed} demo incident${r.incidents_removed === 1 ? '' : 's'} removed.`;
+  closeDetail(); await refresh().catch(() => {}); loadDemo();
+};
+// While a command-centre dashboard is open, deliver due demo calls within ~10 s (Supabase Cron does it every 30 s
+// regardless). Claims are atomic on the server, so several open dashboards never deliver a call twice.
+async function demoTick() {
+  if (!isAdmin() || demoBusy) return;
+  demoBusy = true;
+  try {
+    if (!demoState) await loadDemo();
+    const due = demoState.calls.some(c => c.status === 'PENDING' && c.run_at <= serverNow() + 1);
+    if (due) {
+      const r = await api('/api/demo/run-due', { method: 'POST' }).then(r => r.json());
+      if (r.processed.length) refreshSoon();
+    }
+    if (due || !$('demo').hidden || demoState.calls.some(c => c.status === 'PENDING' || c.status === 'RUNNING')) await loadDemo();
+  } catch {} finally { demoBusy = false; }
+}
 $('deptClose').onclick = () => { $('depts').hidden = true; };
 $('deptForm').onsubmit = async e => {
   e.preventDefault(); $('deptErr').textContent = '';
@@ -521,6 +679,10 @@ async function start() {
     timers.push(setInterval(refreshSoon, 4000));
   }
   timers.push(setInterval(() => render(), 30000));
+  if (isAdmin()) {
+    timers.push(setInterval(demoTick, 10000)); demoTick();
+    timers.push(setInterval(() => { if (!$('demo').hidden && demoState) renderDemoQueue(); }, 1000));
+  }
 }
 
 function stop() {
