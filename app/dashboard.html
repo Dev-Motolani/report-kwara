@@ -62,6 +62,8 @@
   #login input { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:9px; font:inherit; }
   #login button { padding:10px; }
   #loginErr { color:var(--crit) !important; min-height:1em; }
+  #setpw h2 { margin:0; } #setpw p { margin:0; color:var(--muted); font-size:13px; }
+  #setpw input { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:9px; font:inherit; }
   #depts { background:#0f1720e6; }
   #depts .panel { width:min(560px, 100%); max-height:90vh; overflow:auto; }
   #toast { position:fixed; top:64px; left:50%; transform:translateX(-50%); background:var(--crit); color:white; padding:10px 18px; border-radius:8px; font-weight:600; display:none; z-index:2000; max-width:calc(100vw - 32px); }
@@ -87,7 +89,19 @@
     <label>Email<input type="email" id="email" required autocomplete="username"></label>
     <label>Password<input type="password" id="password" required autocomplete="current-password"></label>
     <button type="submit" id="loginBtn">Sign in</button>
+    <a href="#" id="forgot" style="color:var(--muted);font-size:13px">Forgot password?</a>
     <p id="loginErr" role="alert"></p>
+  </form>
+</div>
+
+<div id="setpw" class="overlay" hidden>
+  <form id="setpwForm">
+    <h2>Set your password</h2>
+    <p>Choose a password for your Report Kwara account (at least 10 characters).</p>
+    <label>New password<input type="password" id="newPw" required minlength="10" autocomplete="new-password"></label>
+    <label>Repeat it<input type="password" id="newPw2" required minlength="10" autocomplete="new-password"></label>
+    <button type="submit" id="setpwBtn">Save password</button>
+    <p id="setpwErr" role="alert" style="color:var(--crit);font-size:13px;margin:0"></p>
   </form>
 </div>
 
@@ -279,8 +293,9 @@ async function showDetail(id, fly = true) {
   try { d = await api(`/api/incidents/${id}`).then(r => r.json()); } catch { return; }
   openId = id;
   if (fly) map.flyTo([d.lat, d.lng], 12);
-  const reports = `<h4>${d.reports.length} call(s)</h4>` + d.reports.map(r => `<div class="box"><div class="muted">${esc(r.channel)} · ${esc(r.caller)||'anonymous'} · ${esc(r.ticket.detected_language)} · ${ago(r.created_at)} · ${esc(r.engine)}</div>
-      <div>“${esc(r.transcript)}”</div><div class="muted">English: ${esc(r.ticket.english_translation)}</div></div>`).join('');
+  const reports = `<h4>${d.reports.length} report(s)</h4>` + d.reports.map(r => `<div class="box"><div class="muted">${esc(r.channel)} · ${esc(r.caller)||'anonymous'} · ${esc(r.ticket.detected_language)} · ${ago(r.created_at)} · ${r.engine === 'unprocessed' ? '<b style="color:var(--crit)">not processed: listen</b>' : esc(r.engine)}</div>
+      <div>“${esc(r.transcript)}”</div><div class="muted">English: ${esc(r.ticket.english_translation)}</div>
+      ${r.has_recording ? `<div class="row"><button class="ghost" onclick="listen(${r.id}, this)">▶ Listen to the call</button></div>` : ''}</div>`).join('');
   let body = '';
   if (isAdmin()) {
     body = `<h4>Departments</h4>` + (d.assignments.map(a => `<div class="box">
@@ -318,6 +333,14 @@ async function showDetail(id, fly = true) {
     <div style="display:flex;justify-content:space-between;gap:8px"><h3>${ICON[d.category]||''} #${d.id} ${esc(d.summary)}</h3><button class="ghost" onclick="closeDetail()" aria-label="Close">✕</button></div>
     <div class="muted">${esc(d.landmark)}, ${esc(d.lga)} LGA · ${d.report_count} call(s) · trust ${d.trust_score} · <a style="color:var(--muted)" target="_blank" rel="noopener" href="https://maps.google.com/?q=${d.lat},${d.lng}">open in Maps</a>${d.needs_verification ? ' · needs community verification' : ''}</div>
     ${body}${reports}`;
+}
+async function listen(reportId, btn) {
+  btn.disabled = true; btn.textContent = 'Loading…';
+  try {
+    const blob = await api(`/api/reports/${reportId}/recording`).then(r => r.blob());
+    const a = document.createElement('audio'); a.controls = true; a.autoplay = true; a.style.width = '100%';
+    a.src = URL.createObjectURL(blob); btn.replaceWith(a);
+  } catch (e) { btn.disabled = false; btn.textContent = '▶ Listen to the call'; if (!/unauthorized|forbidden/.test(e.message)) alert(e.message); }
 }
 function closeDetail() { $('detail').style.display='none'; openId = null; }
 
@@ -422,6 +445,24 @@ $('loginForm').onsubmit = async e => {
   $('password').value = '';
   start();
 };
+$('forgot').onclick = async e => {
+  e.preventDefault();
+  const email = $('email').value.trim();
+  if (!email) { $('loginErr').textContent = 'Type your email above first.'; return; }
+  const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + '/' });
+  // Same message either way, so the form doesn't reveal which emails have accounts
+  $('loginErr').textContent = error && /rate|limit/i.test(error.message) ? 'Too many requests. Wait a minute and try again.'
+    : 'If that email has an account, a reset link is on its way.';
+};
+$('setpwForm').onsubmit = async e => {
+  e.preventDefault(); $('setpwErr').textContent = '';
+  if ($('newPw').value !== $('newPw2').value) { $('setpwErr').textContent = 'The two passwords are different.'; return; }
+  $('setpwBtn').disabled = true;
+  const { error } = await sb.auth.updateUser({ password: $('newPw').value });
+  $('setpwBtn').disabled = false;
+  if (error) { $('setpwErr').textContent = error.message; return; }
+  $('setpw').hidden = true; history.replaceState(null, '', location.pathname); start();
+};
 $('signout').onclick = async e => { e.preventDefault(); if (sb) await sb.auth.signOut(); location.reload(); };
 
 function loadScript(src) {
@@ -476,9 +517,15 @@ function stop() {
     try {
       await loadScript('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js');
     } catch { showLogin('Could not load the sign-in library. Check your connection and reload.'); return; }
+    // Invite and password-reset emails land here with the session in the URL; they must set a password first.
+    const linkType = new URLSearchParams(location.hash.slice(1)).get('type') || new URLSearchParams(location.search).get('type');
+    const linkError = new URLSearchParams(location.hash.slice(1)).get('error_description');
     sb = supabase.createClient(cfg.supabase_url, cfg.supabase_anon_key);
+    sb.auth.onAuthStateChange(event => { if (event === 'PASSWORD_RECOVERY') { $('login').hidden = true; $('setpw').hidden = false; } });
     const { data } = await sb.auth.getSession();
-    if (data.session) start(); else showLogin();
+    if (linkError) { showLogin(linkError.replace(/\+/g, ' ') + '. Ask the command centre for a new link.'); history.replaceState(null, '', location.pathname); }
+    else if (data.session && ['invite', 'recovery', 'signup'].includes(linkType)) { $('setpw').hidden = false; }
+    else if (data.session) start(); else showLogin();
   } else if (cfg.auth_required) {
     showLogin(cfg.config_error || 'Sign-in is not configured on the server (SUPABASE_URL / SUPABASE_ANON_KEY).');
     $('loginBtn').disabled = true;

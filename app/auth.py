@@ -141,15 +141,34 @@ async def verify_whatsapp(request: Request) -> bytes:
     return body
 
 
-def verify_at_key(key: str):
-    """Africa's Talking has no request signing, so its callback URLs carry a shared secret: ?key=..."""
-    secret = os.getenv("AT_WEBHOOK_SECRET", "")
-    if not secret:
+def _public_base(request: Request) -> str:
+    """The base URL Twilio called. PUBLIC_URL if it is set to an https address, else what the proxy reports
+    (Vercel sets x-forwarded-proto / x-forwarded-host)."""
+    configured = os.getenv("PUBLIC_URL", "").rstrip("/")
+    if configured.startswith("https://"):
+        return configured
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+    host = request.headers.get("x-forwarded-host", request.headers.get("host", request.url.netloc))
+    return f"{proto}://{host}"
+
+
+async def verify_twilio(request: Request) -> dict:
+    """Check X-Twilio-Signature: base64(HMAC-SHA1(auth token, full URL + every POST field sorted by name)).
+    Returns the form fields. Fails closed on Vercel when TWILIO_AUTH_TOKEN is missing."""
+    form = {k: str(v) for k, v in (await request.form()).multi_items()}
+    token = os.getenv("TWILIO_AUTH_TOKEN", "")
+    if not token:
         if ON_VERCEL:
-            raise HTTPException(503, "AT_WEBHOOK_SECRET not configured")
-        return
-    if not hmac.compare_digest(key, secret):
-        raise HTTPException(401, "Bad key")
+            raise HTTPException(503, "TWILIO_AUTH_TOKEN not configured")
+        return form
+    url = _public_base(request) + request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    payload = url + "".join(k + form[k] for k in sorted(form))
+    expected = base64.b64encode(hmac.new(token.encode(), payload.encode(), hashlib.sha1).digest()).decode()
+    if not hmac.compare_digest(request.headers.get("x-twilio-signature", ""), expected):
+        log.warning("Rejected a Twilio webhook with a bad signature for %s. If every call fails, set PUBLIC_URL "
+                    "to the exact https address configured in Twilio.", request.url.path)
+        raise HTTPException(403, "Bad Twilio signature")
+    return form
 
 
 def verify_cron(authorization: str):

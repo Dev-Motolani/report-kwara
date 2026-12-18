@@ -1,40 +1,86 @@
 # Report Kwara
 
-One public phone line for all of Kwara State. A citizen calls or sends a WhatsApp message in their own language. The AI works out what happened and where, then routes it to **every department that must act**, each with its own severity and instructions. Each ministry or agency signs in and sees **only** its own incidents. The State Command Centre oversees everything.
+One public phone number for all of Kwara State. A citizen **calls or texts in any language** (Yoruba, Hausa, Igbo, Pidgin, Nupe, English and more). Gemini listens, works out what happened and where, routes it to **every department that must act**, and **answers the caller in their own language** before they hang up. Each ministry or agency signs in and sees **only** its own incidents. The State Command Centre oversees everything.
 
 ```
-Feature phone ──► Africa's Talking Voice ──► /voice/callback (records the call)
-WhatsApp voice/text ──► /whatsapp/webhook             │
-                                                       ▼
-                              Whisper speech-to-text ──► Claude triage (JSON ticket)
-                                                       ▼
-             500 m / 2 h dedup + trust scoring (Supabase Postgres + PostGIS)
-                                       ▼
-          AI routes to departments (e.g. FRSC + Health)  ──►  each department's dashboard (Supabase Realtime)
-                                                          ──►  State Command Centre sees all, re-routes
-                Caller gets an SMS / WhatsApp confirmation
+Caller ──► Twilio number ──► /voice/incoming   greeting in English, Yoruba, Hausa, Igbo (Gemini voice) + record
+                         ──► /voice/recorded   "please hold"
+                         ──► /voice/process    Gemini listens to the audio: transcript + language + routing
+                         ──► <Play> reply      Gemini speaks the reply in the caller's language
+                         ──► /voice/status     at hang-up: the same reply by SMS
+SMS ──► /sms/incoming ──► instant SMS reply in the same language        WhatsApp ──► /whatsapp/webhook
+                                   ▼
+        500 m / 2 h duplicate merging + trust scoring (Supabase Postgres + PostGIS)
+                                   ▼
+   departments' dashboards (Supabase Realtime) ── State Command Centre sees all, re-routes, plays back calls
+                                   ▼
+   Supabase Cron every 30 s ──► /api/cron/escalate ──► SMS to duty phones if CRITICAL work isn't acknowledged
 ```
 
-## Run it
+## Set it up (step by step)
+
+Do these in order. Steps marked **(done)** are already finished on the `report_kwara` Supabase project.
+
+### 1. Supabase database (done)
+Tables, row-level security, Realtime, PostGIS, the 13 departments and the Supabase Cron job are applied (`supabase/schema.sql`, then `supabase/cron.sql`).
+
+### 2. Database connection string
+```bash
+.venv/bin/python scripts/set_database_url.py
+```
+Paste the string from Supabase **Connect → Transaction pooler** (port 6543) when asked, then type your database password (hidden). It tests the connection and saves `DATABASE_URL` in `.env`. If you forgot the password: **Project Settings → Database → Reset database password**.
+
+### 3. Supabase sign-in settings (Authentication menu)
+1. **Sign In / Providers → Email**: turn **off** "Allow new users to sign up". Only accounts you create can sign in.
+2. **URL Configuration**: set **Site URL** to your Vercel address (step 5) and add `https://<your-app>.vercel.app/**` to **Redirect URLs**. Invite and password-reset links go there.
+3. **Emails → SMTP Settings**: Supabase's built-in email only delivers to your own team's addresses and a few per hour. To invite ministry staff by email, add an SMTP provider (Resend, Brevo, Gmail). Without one, use **Add user → Create new user** with a password and **Auto Confirm User** ticked, and give the password to the person.
+
+### 4. Keys (you paste these)
+| Name | Where to get it |
+|---|---|
+| `GEMINI_API_KEY` | aistudio.google.com/apikey |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` | Twilio Console home page, "Account Info" |
+| `TWILIO_PHONE_NUMBER` | your Twilio number, e.g. `+15551234567` |
+| `CRON_SECRET` | Supabase **Integrations → Vault** → `report_kwara_cron_secret` → reveal → copy |
+| `DATABASE_URL` | step 2 |
+| `SUPABASE_URL`, `SUPABASE_ANON_KEY` | already in `.env` (the publishable key, never the secret key) |
+
+### 5. Vercel
+On vercel.com: **Add New → Project**, import `Dev-Motolani/report-kwara`. Under **Environment Variables** add every key from step 4 (plus `PUBLIC_URL` = the address Vercel gives you, e.g. `https://report-kwara.vercel.app`). Deploy. Every push to `main` redeploys. If you add or change a variable later, redeploy so it takes effect.
+
+### 6. Tell Supabase Cron where the app is
+Supabase **Integrations → Vault** → edit `report_kwara_app_url` → set it to your Vercel address (no trailing slash). Escalation checks start within 30 s. Check: **Integrations → Cron → report-kwara-escalate → History**, or in the SQL editor
+`select status_code, left(content, 120) from net._http_response order by created desc limit 3;` (200 = working, 401 = `CRON_SECRET` in Vercel doesn't match Vault).
+
+### 7. Twilio number
+Twilio Console → **Phone Numbers → Manage → Active numbers** → your number:
+- **Voice → A call comes in**: Webhook, `https://<your-app>.vercel.app/voice/incoming`, HTTP POST
+- **Voice → Call status changes**: `https://<your-app>.vercel.app/voice/status`, HTTP POST
+- **Messaging → A message comes in**: Webhook, `https://<your-app>.vercel.app/sms/incoming`, HTTP POST
+
+Every Twilio request is signature-checked with your auth token against `PUBLIC_URL`, so it must be exactly the address above.
+
+### 8. Staff accounts
+Create each person in **Authentication → Users**, then link them in the SQL editor (see "Adding staff" below). Create yourself as `admin` first.
+
+### 9. Try it
+Call the number, speak in Yoruba/Hausa/Igbo/Pidgin, and watch the incident appear on the dashboard. You should hear the reply in your language and get the same text by SMS.
+
+### Things to know (hackathon)
+- **Twilio trial accounts** can only call/SMS **verified** numbers (Console → Verified Caller IDs), and messages start with "Sent from your Twilio trial account". Upgrade to remove both.
+- Twilio doesn't sell Nigerian (+234) numbers; callers in Nigeria dial an international number. SMS to Nigerian networks may need a registered sender ID for reliable delivery.
+- Gemini **understands** Yoruba, Hausa, Igbo and Pidgin well. Its **spoken** replies in Yoruba, Hausa and Igbo are less polished than in English: try a few calls, and change `GEMINI_TTS_VOICE` if you like another voice better. The SMS reply is always in the caller's language.
+- If Gemini is down, calls are still saved with the recording and shown to the command centre as "not processed: listen", never dropped. Typed reports fall back to a keyword engine.
+- Supabase's free plan pauses projects after a period of inactivity. For a real emergency line, use a paid plan.
+
+## Run it locally
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-cp .env.example .env        # add ANTHROPIC_API_KEY at minimum
 .venv/bin/uvicorn app.main:app --reload --port 8000
 ```
 
-Open http://localhost:8000. Use **Sample calls**, or **Demo: 5 callers** to show 5 calls merging into one incident.
-
-Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy for offline demos. If `ANTHROPIC_API_KEY` isn't set, or Claude can't be reached, an offline keyword engine takes over so reports are never lost. The dashboard shows which engine handled each report.
-
-## Deploy (Vercel + Supabase)
-
-1. **Supabase**: create a project. Run `.venv/bin/python scripts/set_database_url.py` and paste the **Connect → Transaction pooler** string (port 6543). The script URL-encodes your password and sets `DATABASE_URL`. The direct `db.<ref>` host is IPv6-only and won't work from Vercel. Then and copy the Project URL and anon key into `SUPABASE_URL` and `SUPABASE_ANON_KEY`. Then apply the schema:
-   ```bash
-   set -a; . ./.env; set +a; psql "$DATABASE_URL" -f supabase/schema.sql
-   ```
-2. **Vercel**: on vercel.com, choose **Add New → Project**, import this GitHub repo, add the variables from `.env` under **Environment Variables**, then deploy. Each push to `main` redeploys. The entrypoint is `index:app`, set in `pyproject.toml`.
-3. Set `PUBLIC_URL` to the Vercel URL. Use it for the Africa's Talking and WhatsApp webhooks below.
+Open http://localhost:8000. Without `DATABASE_URL` the data goes to a local SQLite file; without Supabase settings sign-in is off and you are the command centre. To receive real calls locally, run `ngrok http 8000`, set `PUBLIC_URL` to the ngrok address and point the Twilio webhooks at it.
 
 ## Departments and roles
 
@@ -50,10 +96,10 @@ Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy fo
   This is enforced twice: in the API, and in database row-level security, which also covers Realtime.
 
 ### Escalation alerts (nothing critical sits unseen)
-If a department hasn't acknowledged a **CRITICAL** assignment within **3 minutes**, its duty phone(s) get an SMS. After **10 minutes**, the command centre gets one too. For **HIGH** assignments the deadlines are 15 and 45 minutes. You can change them with `ESCALATE_CRITICAL_MIN` / `ESCALATE_HIGH_MIN`. Each alert is sent at most once per level, even if several checks run at the same time.
-- **Duty phones**: in **Departments**, enter each department's on-call number(s). Staff can also get alerts if a phone is added to their `staff.phone`. These numbers are internal; citizens only ever use the one public line.
-- **On the dashboard**: overdue work shows a flashing ⏰ badge. Click **🔔 Turn on alerts** to get a sound and a desktop notification whenever new critical work arrives.
-- **Scheduler**: locally, the app checks every 30 s by itself. On Vercel, something must call `/api/cron/escalate` every minute with `Authorization: Bearer <CRON_SECRET>`. The free option is Supabase pg_cron: fill in and run [`supabase/escalation_cron.sql`](supabase/escalation_cron.sql). Vercel Cron also works, but only on the Pro plan; Hobby runs cron jobs once a day.
+If a department hasn't acknowledged a **CRITICAL** assignment within **3 minutes**, its duty phone(s) get an SMS. After **10 minutes**, the command centre gets one too. For **HIGH** assignments the deadlines are 15 and 45 minutes (`ESCALATE_CRITICAL_MIN` / `ESCALATE_HIGH_MIN`). Each alert is sent at most once per level, even if checks overlap.
+- **Duty phones**: in **Departments**, enter each department's on-call number(s), e.g. `0803 123 4567` (saved as `+2348031234567`). Staff can also get alerts via `staff.phone`. These numbers are internal; citizens only use the one public number.
+- **On the dashboard**: overdue work shows a flashing ⏰ badge. Click **🔔 Turn on alerts** for a sound and a desktop notification when new critical work arrives.
+- **Clock**: Supabase Cron calls `/api/cron/escalate` every 30 seconds (`supabase/cron.sql`). Locally the app checks every 30 s by itself.
 
 ### Adding staff
 1. In Supabase, go to **Authentication → Providers → Email** and turn **off** "Allow new users to sign up".
@@ -73,18 +119,11 @@ If a department hasn't acknowledged a **CRITICAL** assignment within **3 minutes
    ```
 
 ### Security
-- Reports hold caller phone numbers. Only the departments assigned to an incident, and the command centre, can see them, and only through the API.
-- **WhatsApp webhook**: the `X-Hub-Signature-256` signature is checked with `WHATSAPP_APP_SECRET`.
-- **Africa's Talking**: it doesn't sign requests, so its callback URL carries a secret: `PUBLIC_URL/voice/callback?key=<AT_WEBHOOK_SECRET>`.
-- **Fails closed**: on Vercel, missing or misplaced Supabase settings or webhook secrets return 503 instead of leaving the app open. A secret key is never sent to browsers.
-- Locally, with no Supabase settings, you are the command centre with no sign-in, which is handy for offline demos.
-
-## Connect real phones (hackathon setup)
-
-1. Use the Vercel URL. For local testing, run `ngrok http 8000` and set `PUBLIC_URL` to the ngrok URL.
-2. **Africa's Talking**: get a voice number and set its callback URL to `PUBLIC_URL/voice/callback?key=<AT_WEBHOOK_SECRET>`. Add `AT_USERNAME`, `AT_API_KEY` and `AT_WEBHOOK_SECRET`. This one number is the only line citizens need.
-3. **WhatsApp Cloud API**: set the webhook to `PUBLIC_URL/whatsapp/webhook` with verify token `WHATSAPP_VERIFY_TOKEN`, subscribe to `messages`, and set `WHATSAPP_APP_SECRET`.
-4. **Whisper**: set `OPENAI_API_KEY` so voice recordings get transcribed.
+- Caller phone numbers and call recordings are only visible to the command centre and the departments assigned to that incident, and only through the API. Browsers can never read the `reports` or `staff` tables, or departments' duty phones.
+- **Twilio webhooks**: every request's `X-Twilio-Signature` is checked with `TWILIO_AUTH_TOKEN`. Audio URLs given to Twilio are signed too.
+- **WhatsApp webhook**: `X-Hub-Signature-256` is checked with `WHATSAPP_APP_SECRET`.
+- **Cron**: `/api/cron/escalate` needs `Authorization: Bearer <CRON_SECRET>`; the secret lives in Supabase Vault and Vercel only.
+- **Fails closed**: on Vercel, missing sign-in settings or webhook secrets return 503 instead of leaving the app open. A secret Supabase key is never sent to browsers.
 
 ## API
 
@@ -96,7 +135,8 @@ All `/api/*` routes except `/api/config` need `Authorization: Bearer <Supabase a
 | POST | `/api/report` | Command centre: `{"transcript": "...", "caller": "+234..."}` runs the full pipeline |
 | GET | `/api/departments` / POST `/api/departments` | List departments / onboard one (command centre) |
 | GET | `/api/incidents` | Your department's incidents; everything for the command centre (`?department=` filter) |
-| GET | `/api/incidents/{id}` | Incident, its departments and every merged call |
+| GET | `/api/incidents/{id}` | Incident, its departments and every merged report |
+| GET | `/api/reports/{id}/recording` | Play back the original call (MP3) |
 | PATCH | `/api/departments/{id}` | Command centre: edit a department (description, duty phones, active) |
 | GET/POST | `/api/cron/escalate` | Scheduler only (`Authorization: Bearer <CRON_SECRET>`): send overdue alerts |
 | POST | `/api/assignments/{id}/status` | `{"status": "ACKNOWLEDGED", "note": "..."}`: a department updates its own part |
@@ -104,19 +144,24 @@ All `/api/*` routes except `/api/config` need `Authorization: Bearer <Supabase a
 | POST | `/api/incidents/{id}/status?status=DISMISSED` | Command centre: OPEN, RESOLVED or DISMISSED for the whole incident |
 | GET | `/api/config` | Public Supabase URL and anon key for sign-in and Realtime (no auth) |
 
+Twilio webhooks (signature-checked): `POST /voice/incoming`, `/voice/recorded`, `/voice/process`, `/voice/status`, `/sms/incoming`; `GET /voice/audio/{greeting|reply-N}?sig=` serves Gemini speech for `<Play>`.
+
 ## Files
 
-- `app/triage.py`: Claude prompt and multi-department routing (only existing departments are allowed), offline fallback
-- `app/db.py`: incidents, department assignments, staff, seeded departments, deduplication (Supabase/PostGIS or SQLite)
-- `supabase/schema.sql`: tables, department-scoped row-level security and Realtime
-- `index.py` + `pyproject.toml`: Vercel entrypoint and dependencies
-- `app/channels.py`: Whisper, Africa's Talking SMS (caller confirmations), WhatsApp
+- `app/triage.py`: Gemini prompt, multi-department routing from text or call audio (only existing departments allowed), keyword fallback
+- `app/voice.py`: Gemini text-to-speech for the greeting and replies, signed audio URLs
+- `app/channels.py`: Twilio SMS and recordings, WhatsApp, phone number normalisation
+- `app/main.py`: API, Twilio call/SMS flow, WhatsApp, escalation
+- `app/db.py`: incidents, department assignments, staff, deduplication (Supabase/PostGIS or SQLite)
 - `app/auth.py`: staff sign-in checks and webhook verification
 - `app/kwara.py`: the 16 LGAs and landmark coordinates
-- `app/dashboard.html`: command dashboard
+- `app/dashboard.html`: department and command-centre dashboard
+- `supabase/schema.sql`, `supabase/cron.sql`: database, security rules, Realtime, Supabase Cron
+- `index.py` + `pyproject.toml`: Vercel entrypoint and dependencies
 
-## Production next steps
+## Next steps after the hackathon
 
+- Live two-way voice conversation with Gemini Live (follow-up questions such as "is anyone trapped?"). It needs a WebSocket server (Twilio Media Streams), which Vercel functions can't host.
+- Native-speaker recorded prompts for the greeting in Nupe, Bariba and Fulfulde.
+- Staff management screen instead of SQL.
 - Ignore repeated WhatsApp webhook deliveries by tracking message IDs.
-- Use YarnGPT or pre-recorded native audio for spoken replies in Yoruba, Nupe and Hausa.
-- Let callers hold a back-and-forth voice conversation (follow-up questions in their language) instead of one recording.

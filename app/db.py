@@ -131,7 +131,7 @@ CREATE TABLE IF NOT EXISTS incidents (
 CREATE TABLE IF NOT EXISTS reports (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     incident_id INTEGER, created_at REAL, channel TEXT, caller TEXT,
-    transcript TEXT, ticket_json TEXT, engine TEXT
+    transcript TEXT, ticket_json TEXT, engine TEXT, recording_sid TEXT, call_sid TEXT
 );
 CREATE TABLE IF NOT EXISTS incident_assignments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -153,6 +153,7 @@ SQLITE_ADDED_COLUMNS = [
     ("departments", "alert_phone TEXT"), ("staff", "phone TEXT"),
     ("incident_assignments", "new_since REAL"), ("incident_assignments", "escalation_level INTEGER NOT NULL DEFAULT 0"),
     ("incident_assignments", "escalated_at REAL"),
+    ("reports", "recording_sid TEXT"), ("reports", "call_sid TEXT"),
 ]
 
 
@@ -259,14 +260,21 @@ def _upsert_assignment(c, incident_id, a) -> bool:
     return False
 
 
-def upsert_incident(ticket, assignments, lat, lng, lga, channel, caller, transcript, engine) -> tuple[dict, bool, list]:
+SPAM_DISMISS_TRUST = 30  # unclear reports at or below this trust are filed away; above it a human must review
+
+
+def upsert_incident(ticket, assignments, lat, lng, lga, channel, caller, transcript, engine,
+                    recording_sid=None, call_sid=None) -> tuple[dict, bool, list]:
     """Record a report. Merges into a nearby open incident of the same category.
 
     assignments: [{department_id, severity, action_required, reason}] already validated against active departments.
-    Returns (incident, is_new, newly_added_department_ids).
+    Returns (incident, is_new, newly_added_department_ids); incident["report_id"] is the report just stored.
+    Unclear or unprocessed reports never merge (their location is unknown) and are only filed away
+    automatically when clearly a prank (trust <= SPAM_DISMISS_TRUST); otherwise the command centre reviews them.
     """
+    unclear = ticket.category == "SPAM_UNCLEAR"
     with conn() as c:
-        match = _find_match(c, ticket.category, lat, lng)
+        match = None if unclear else _find_match(c, ticket.category, lat, lng)
         if match:
             urg = max(match["urgency"], ticket.urgency, key=SEVERITY_RANK.get)
             trust = min(100, max(match["trust_score"] or 0, ticket.trust_score) + 10)  # corroboration
@@ -274,7 +282,7 @@ def upsert_incident(ticket, assignments, lat, lng, lga, channel, caller, transcr
                (urg, trust, match["id"]))
             inc_id, is_new = match["id"], False
         else:
-            status = "DISMISSED" if ticket.category == "SPAM_UNCLEAR" else "OPEN"
+            status = "DISMISSED" if unclear and ticket.trust_score <= SPAM_DISMISS_TRUST else "OPEN"
             vals = (ticket.category, ticket.urgency, lga, ticket.specific_landmark, ticket.incident_summary,
                     lat, lng, ticket.trust_score, ticket.requires_community_verification, status)
             if USE_PG:
@@ -290,10 +298,32 @@ def upsert_incident(ticket, assignments, lat, lng, lga, channel, caller, transcr
                        VALUES (?,?,?,?,?,?,?,?,?,?,now(),now()) RETURNING id""", vals).fetchone()["id"]
             is_new = True
         added = [a["department_id"] for a in assignments if _upsert_assignment(c, inc_id, a)]
-        _x(c, """INSERT INTO reports (incident_id, created_at, channel, caller, transcript, ticket_json, engine)
-                 VALUES (%s,now(),%s,%s,%s,%s,%s)""",
-           (inc_id, channel, caller, transcript, ticket.model_dump_json(), engine))
-    return get_incident(inc_id, with_reports=False), is_new, added
+        report_id = _x(c, """INSERT INTO reports (incident_id, created_at, channel, caller, transcript, ticket_json, engine,
+                                                  recording_sid, call_sid)
+                             VALUES (%s,now(),%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                       (inc_id, channel, caller, transcript, ticket.model_dump_json(), engine, recording_sid,
+                        call_sid)).fetchone()["id"]
+    inc = get_incident(inc_id, with_reports=False)
+    inc["report_id"] = report_id
+    return inc, is_new, added
+
+
+def get_report(report_id: int) -> dict | None:
+    with conn() as c:
+        r = _x(c, """SELECT id, incident_id, channel, caller, ticket_json, engine, recording_sid, call_sid
+                     FROM reports WHERE id=%s""", (report_id,)).fetchone()
+    if not r:
+        return None
+    r = _row(r)
+    t = r.pop("ticket_json")
+    r["ticket"] = t if isinstance(t, dict) else json.loads(t)
+    return r
+
+
+def report_id_for_call(call_sid: str) -> int | None:
+    with conn() as c:
+        r = _x(c, "SELECT id FROM reports WHERE call_sid=%s ORDER BY id DESC LIMIT 1", (call_sid,)).fetchone()
+        return r["id"] if r else None
 
 
 def _assignments_for(c, incident_ids) -> dict[int, list[dict]]:
@@ -333,9 +363,10 @@ def get_incident(inc_id: int, with_reports=True) -> dict | None:
         d["assignments"] = _assignments_for(c, [inc_id])[inc_id]
         if with_reports:
             d["reports"] = []
-            for r in _x(c, """SELECT id, created_at, channel, caller, transcript, ticket_json, engine
+            for r in _x(c, """SELECT id, created_at, channel, caller, transcript, ticket_json, engine, recording_sid
                               FROM reports WHERE incident_id=%s ORDER BY created_at""", (inc_id,)).fetchall():
                 r = _row(r)
+                r["has_recording"] = bool(r.pop("recording_sid"))
                 t = r.pop("ticket_json")
                 r["ticket"] = t if isinstance(t, dict) else json.loads(t)
                 d["reports"].append(r)

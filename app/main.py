@@ -8,9 +8,9 @@ import asyncio
 import logging
 import json
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import quote
 
 from dotenv import load_dotenv
 
@@ -20,11 +20,13 @@ from typing import Literal  # noqa: E402
 
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Query, Request  # noqa: E402
 from fastapi.responses import FileResponse, PlainTextResponse, Response  # noqa: E402
+from xml.sax.saxutils import escape as xml_escape  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
 from . import auth, channels, db  # noqa: E402
 from .kwara import locate  # noqa: E402
-from .triage import clean_assignments, triage  # noqa: E402
+from . import voice  # noqa: E402
+from .triage import clean_assignments, triage, triage_audio  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("report_kwara")
@@ -58,16 +60,22 @@ db.init()
 
 
 # ---------- core pipeline ----------
-async def process_report(transcript: str, channel: str, caller: str = "") -> dict:
-    """Triage a report, route it to departments, merge duplicates. Departments pick it up from their dashboards."""
-    departments = await asyncio.to_thread(db.list_departments)
-    ticket, engine = await asyncio.to_thread(triage, transcript, departments)
+async def process_report(transcript: str, channel: str, caller: str = "", *, ticket=None, engine: str = "",
+                         departments: list | None = None, timeout_ms: int | None = None,
+                         recording_sid: str | None = None, call_sid: str | None = None) -> dict:
+    """Triage a report (unless an audio ticket is passed in), route it to departments, merge duplicates.
+    Departments pick it up from their dashboards."""
+    if departments is None:
+        departments = await asyncio.to_thread(db.list_departments)
+    if ticket is None:
+        ticket, engine = await asyncio.to_thread(triage, transcript, departments, timeout_ms)
     assignments = clean_assignments(ticket, departments)
     lat, lng, lga = locate(ticket.lga, ticket.specific_landmark, transcript)
     if ticket.lga != "Unknown":
         lga = ticket.lga
     incident, is_new, added = await asyncio.to_thread(
-        db.upsert_incident, ticket, assignments, lat, lng, lga, channel, caller, transcript, engine
+        db.upsert_incident, ticket, assignments, lat, lng, lga, channel, caller, transcript, engine,
+        recording_sid, call_sid,
     )
     log.info("Incident #%s %s (%s, new=%s, engine=%s) -> %s", incident["id"], ticket.category, ticket.urgency,
              is_new, engine, [a["department_id"] for a in assignments] or "no department")
@@ -149,7 +157,7 @@ def departments(staff: dict = Depends(auth.require_staff)):
     return rows
 
 
-PHONES = r"^\s*(\+?\d{7,15})(\s*,\s*\+?\d{7,15})*\s*$"  # one or more numbers, comma-separated
+PHONES = r"^[\d\s+(),.\-]{7,200}$"  # loose shape check; _phones() validates each number properly
 
 
 class NewDepartment(BaseModel):
@@ -157,6 +165,19 @@ class NewDepartment(BaseModel):
     name: str = Field(min_length=3, max_length=120)
     handles: str = Field(min_length=10, max_length=600)
     alert_phone: str | None = Field(default=None, pattern=PHONES)
+
+
+def _phones(value: str | None) -> str | None:
+    """'0803 123 4567, +2348051234567' -> '+2348031234567,+2348051234567' (Twilio needs E.164)."""
+    if not value or not value.strip():
+        return None
+    out = []
+    for raw in value.split(","):
+        n = channels.to_e164(raw)
+        if not n:
+            raise HTTPException(422, f"Not a valid phone number: {raw.strip()}")
+        out.append(n)
+    return ",".join(dict.fromkeys(out))
 
 
 class DepartmentUpdate(BaseModel):
@@ -171,7 +192,7 @@ def onboard_department(body: NewDepartment, staff: dict = Depends(auth.require_a
     """Onboard a ministry/agency. The AI starts routing to it on the next report, using `handles`."""
     if any(d["id"] == body.id for d in db.list_departments(active_only=False)):
         raise HTTPException(409, "A department with this id already exists")
-    return db.add_department(body.id, body.name, body.handles, (body.alert_phone or "").replace(" ", "") or None)
+    return db.add_department(body.id, body.name, body.handles, _phones(body.alert_phone))
 
 
 @app.patch("/api/departments/{dept_id}")
@@ -179,7 +200,7 @@ def edit_department(dept_id: str, body: DepartmentUpdate, staff: dict = Depends(
     """Command centre: change a department's description, duty phone(s) for escalation alerts, or deactivate it."""
     fields = body.model_dump(exclude_unset=True)
     if "alert_phone" in fields:
-        fields["alert_phone"] = (fields["alert_phone"] or "").replace(" ", "") or None
+        fields["alert_phone"] = _phones(fields["alert_phone"])
     d = db.update_department(dept_id, fields)
     if not d:
         raise HTTPException(404, "Department not found")
@@ -305,44 +326,151 @@ def incident_status(inc_id: int, status: Literal["OPEN", "RESOLVED", "DISMISSED"
     return _scope(db.get_incident(inc_id), staff)
 
 
-# ---------- Africa's Talking voice ----------
-GREETING = ("Kaabo si Report Kwara. Welcome to Report Kwara. "
-            "After the beep, tell us what happened and where. Press hash when you finish.")
+# ---------- Twilio: voice calls and SMS on the one public number ----------
+# Twilio gives every webhook 15 s to answer, and Vercel stops work once a response is sent, so a call is a chain
+# of short steps:  /voice/incoming (greeting + record)  ->  /voice/recorded ("please hold")  ->  /voice/process
+# (Gemini listens, routes, writes a reply in the caller's language)  ->  <Play> /voice/audio/reply-N (Gemini
+# speaks it)  ->  /voice/status at hang-up (SMS of the same reply, even if the caller hung up early).
+IN_CALL_AI_MS = 10_000  # leaves room for the recording download and database writes inside Twilio's 15 s
+RE_SID = r"^RE[0-9a-fA-F]{32}$"
+CA_SID = r"^CA[0-9a-fA-F]{32}$"
 
 
-@app.post("/voice/callback")
-async def voice_callback(isActive: str = Form("1"), callerNumber: str = Form(""), recordingUrl: str = Form(""),
-                         key: str = Query("")):
-    """AT calls this when a call arrives, and again with isActive=0 (plus recordingUrl) when it ends.
-    Configure the AT callback URL as PUBLIC_URL/voice/callback?key=AT_WEBHOOK_SECRET."""
-    auth.verify_at_key(key)
-    if isActive == "0":
-        # Call is over, nobody is waiting on this response: safe to do the slow work here.
-        if recordingUrl:
-            try:
-                text = await channels.transcribe(recordingUrl)
-                if text:
-                    res = await process_report(text, "voice", callerNumber)
-                    await channels.send_sms([callerNumber], res["ticket"]["citizen_reply_audio_script"][:159])
-            except Exception:
-                log.exception("Voice processing failed for %s", recordingUrl)
-        return PlainTextResponse("")
-    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Record finishOnKey="#" maxLength="90" trimSilence="true" playBeep="true" callbackUrl="{PUBLIC_URL}/voice/recorded?key={quote(key)}">
-    <Say voice="en-US-Standard-C">{GREETING}</Say>
-  </Record>
-</Response>"""
-    return Response(xml, media_type="application/xml")
+def twiml(body: str) -> Response:
+    return Response(f'<?xml version="1.0" encoding="UTF-8"?><Response>{body}</Response>', media_type="application/xml")
+
+
+def _say(text: str) -> str:
+    return f'<Say voice="Polly.Joanna">{xml_escape(text)}</Say>'
+
+
+def _media_url(request: Request, name: str) -> str:
+    return f"{auth._public_base(request)}/voice/audio/{name}?sig={voice.sign(name)}"
+
+
+@app.post("/voice/incoming")
+async def voice_incoming(request: Request):
+    """Twilio phone number > Voice > "A call comes in": POST {PUBLIC_URL}/voice/incoming"""
+    await auth.verify_twilio(request)
+    greeting = await asyncio.to_thread(voice.greeting_audio)  # cached after the first call
+    intro = f"<Play>{xml_escape(_media_url(request, 'greeting'))}</Play>" if greeting else _say(voice.GREETING)
+    base = auth._public_base(request)
+    return twiml(f"{intro}"
+                 f'<Record action="{base}/voice/recorded" method="POST" maxLength="120" timeout="5" '
+                 f'finishOnKey="#" playBeep="true" trim="trim-silence"/>'
+                 + _say("We did not hear anything. Please call again and tell us what happened and where.")
+                 + "<Hangup/>")
 
 
 @app.post("/voice/recorded")
-async def voice_recorded(key: str = Query("")):
-    auth.verify_at_key(key)
-    # Processing happens on the end-of-call notification above, so the caller isn't kept waiting here.
-    xml = """<?xml version="1.0" encoding="UTF-8"?>
-<Response><Say>E se. Thank you. Your report has been received and help is being notified.</Say></Response>"""
-    return Response(xml, media_type="application/xml")
+async def voice_recorded(request: Request):
+    """<Record> finished. Answer at once and hand over to /voice/process, which gets its own 15 s."""
+    form = await auth.verify_twilio(request)
+    rec = form.get("RecordingSid", "")
+    if not re.match(RE_SID, rec) or int(form.get("RecordingDuration") or 0) < 1:
+        return twiml(_say("We did not hear anything. Please call again and tell us what happened and where.")
+                     + "<Hangup/>")
+    base = auth._public_base(request)
+    return twiml(_say("Thank you. Please hold.")
+                 + f'<Redirect method="POST">{base}/voice/process?rec={rec}</Redirect>')
+
+
+@app.post("/voice/process")
+async def voice_process(request: Request, rec: str = Query("", pattern=RE_SID)):
+    form = await auth.verify_twilio(request)
+    caller, call_sid = form.get("From", ""), form.get("CallSid", "")
+    departments = await asyncio.to_thread(db.list_departments)
+    audio = None
+    for attempt in range(4):  # Twilio may still be finalising the file for a moment after <Record> ends
+        try:
+            audio = await channels.fetch_recording(rec)
+            break
+        except Exception as e:  # noqa: BLE001
+            if attempt == 3:
+                log.error("Could not download recording %s: %s", rec, type(e).__name__)
+            else:
+                await asyncio.sleep(0.6)
+    if audio:
+        transcript, ticket, engine = await asyncio.to_thread(triage_audio, audio, "audio/mpeg", departments,
+                                                             IN_CALL_AI_MS)
+    else:
+        from .triage import unprocessed_ticket
+        transcript, ticket, engine = "[Voice report: the recording could not be downloaded.]", unprocessed_ticket(), "unprocessed"
+    try:
+        res = await process_report(transcript, "voice", caller, ticket=ticket, engine=engine, departments=departments,
+                                   recording_sid=rec, call_sid=call_sid if re.match(CA_SID, call_sid) else None)
+    except Exception:
+        log.exception("Could not save voice report %s", rec)
+        return twiml(_say("Thank you. We received your call. If you are in danger, please call 112.") + "<Hangup/>")
+    reply = res["ticket"]["citizen_reply_audio_script"]
+    if engine == "gemini":
+        # Gemini speaks the reply in the caller's language when Twilio fetches this URL
+        name = "reply-%d" % res["incident"]["report_id"]
+        return twiml(f"<Play>{xml_escape(_media_url(request, name))}</Play><Hangup/>")
+    return twiml(_say(reply) + "<Hangup/>")
+
+
+@app.get("/voice/audio/{name}")
+async def voice_audio(name: str, sig: str = Query("")):
+    """Audio for <Play>. Signed, because Twilio doesn't sign media fetches. Never errors: on any failure it
+    returns a second of silence so the call carries on (the caller still gets the SMS)."""
+    if not voice.check(name, sig):
+        raise HTTPException(403)
+    wav = None
+    if name == "greeting":
+        wav = await asyncio.to_thread(voice.greeting_audio)
+    elif m := re.fullmatch(r"reply-(\d+)", name):
+        r = await asyncio.to_thread(db.get_report, int(m.group(1)))
+        if r:
+            wav = await asyncio.to_thread(voice.tts, r["ticket"]["citizen_reply_audio_script"], voice.REPLY_STYLE, 12_000)
+    return Response(wav or voice.SILENCE_WAV, media_type="audio/wav",
+                    headers={"Cache-Control": "public, max-age=86400" if name == "greeting" else "no-store"})
+
+
+@app.post("/voice/status")
+async def voice_status(request: Request):
+    """Twilio phone number > Voice > "Call status changes": POST {PUBLIC_URL}/voice/status
+    When the call ends, text the caller the same reply in their language (they may have hung up early)."""
+    form = await auth.verify_twilio(request)
+    if form.get("CallStatus") != "completed" or not re.match(CA_SID, form.get("CallSid", "")):
+        return Response(status_code=204)
+    rid = await asyncio.to_thread(db.report_id_for_call, form["CallSid"])
+    r = rid and await asyncio.to_thread(db.get_report, rid)
+    if r and r["caller"]:
+        await channels.send_sms([r["caller"]], r["ticket"]["citizen_reply_audio_script"][:480])
+    return Response(status_code=204)
+
+
+@app.post("/sms/incoming")
+async def sms_incoming(request: Request):
+    """Twilio phone number > Messaging > "A message comes in": POST {PUBLIC_URL}/sms/incoming
+    A text report gets a reply in the same language, straight back in the response."""
+    form = await auth.verify_twilio(request)
+    body, sender = (form.get("Body") or "").strip(), form.get("From", "")
+    if not body:
+        return twiml("")
+    try:
+        res = await process_report(body[:4000], "sms", sender, timeout_ms=IN_CALL_AI_MS)
+        reply = res["ticket"]["citizen_reply_audio_script"]
+    except Exception:
+        log.exception("SMS report failed")
+        reply = "Report Kwara: we received your message. If you are in danger, call 112."
+    return twiml(f"<Message>{xml_escape(reply[:480])}</Message>")
+
+
+@app.get("/api/reports/{report_id}/recording")
+async def report_recording(report_id: int, staff: dict = Depends(auth.require_staff)):
+    """Play back the original call. Only the command centre and departments assigned to the incident."""
+    r = await asyncio.to_thread(db.get_report, report_id)
+    if not r or not r["recording_sid"]:
+        raise HTTPException(404, "No recording")
+    _require_access(r["incident_id"], staff)
+    try:
+        audio = await channels.fetch_recording(r["recording_sid"])
+    except Exception as e:  # noqa: BLE001
+        log.error("Recording %s unavailable: %s", r["recording_sid"], type(e).__name__)
+        raise HTTPException(502, "Recording is not available from Twilio") from e
+    return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
 # ---------- WhatsApp Cloud API ----------
@@ -370,8 +498,12 @@ async def _process_wa(m: dict):
         if m.get("type") == "text":
             text = m["text"]["body"]
         elif m.get("type") in ("audio", "voice"):
-            url, headers = await channels.whatsapp_media_url(m[m["type"]]["id"])
-            text = await channels.transcribe(url, headers=headers)
+            audio, mime = await channels.whatsapp_media(m[m["type"]]["id"])
+            departments = await asyncio.to_thread(db.list_departments)
+            text, ticket, engine = await asyncio.to_thread(triage_audio, audio, mime, departments)
+            res = await process_report(text, "whatsapp", sender, ticket=ticket, engine=engine, departments=departments)
+            await channels.whatsapp_reply(sender, res["ticket"]["citizen_reply_audio_script"])
+            return
         else:
             return
         if text:

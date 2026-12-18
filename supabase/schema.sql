@@ -1,4 +1,4 @@
--- Report Kwara schema for Supabase (Postgres + PostGIS). Safe to re-run.
+-- Report Kwara schema for Supabase (Postgres + PostGIS). Safe to re-run. Then run cron.sql.
 -- Departments are seeded by the app on first start if the table is empty (app/db.py DEFAULT_DEPARTMENTS).
 create extension if not exists postgis with schema extensions;
 
@@ -48,6 +48,10 @@ create table if not exists public.reports (
   engine text
 );
 create index if not exists reports_incident_idx on public.reports (incident_id);
+-- Twilio ids: play back the original call; text the caller when the call ends
+alter table public.reports add column if not exists recording_sid text;
+alter table public.reports add column if not exists call_sid text;
+create index if not exists reports_call_idx on public.reports (call_sid) where call_sid is not null;
 
 -- ---------- assignments: which departments must act on an incident, with their own severity and status ----------
 create table if not exists public.incident_assignments (
