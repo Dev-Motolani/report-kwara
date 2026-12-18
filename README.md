@@ -27,7 +27,7 @@ Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy fo
 
 ## Deploy (Vercel + Supabase)
 
-1. **Supabase**: create a project. Open **Connect**, copy the *Transaction pooler* URI (port 6543) into `DATABASE_URL`, and copy the Project URL and anon key into `SUPABASE_URL` and `SUPABASE_ANON_KEY`. Then apply the schema:
+1. **Supabase**: create a project. Run `.venv/bin/python scripts/set_database_url.py` and paste the **Connect → Transaction pooler** string (port 6543). The script URL-encodes your password and sets `DATABASE_URL`. The direct `db.<ref>` host is IPv6-only and won't work from Vercel. Then and copy the Project URL and anon key into `SUPABASE_URL` and `SUPABASE_ANON_KEY`. Then apply the schema:
    ```bash
    set -a; . ./.env; set +a; psql "$DATABASE_URL" -f supabase/schema.sql
    ```
