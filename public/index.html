@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report Kwara Command</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root { --bg:#0f1720; --panel:#16212d; --line:#243444; --text:#e6edf3; --muted:#8aa0b4;
+          --crit:#ef4444; --high:#f59e0b; --mod:#3b82f6; --low:#64748b; --ok:#22c55e; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; gap:16px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; } header h1 span { color:var(--ok); }
+  .stats { display:flex; gap:10px; margin-left:auto; flex-wrap:wrap; }
+  .stat { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:4px 10px; font-size:12px; color:var(--muted); }
+  .stat b { color:var(--text); font-size:15px; margin-right:4px; }
+  .live { width:8px; height:8px; border-radius:50%; background:var(--ok); display:inline-block; margin-right:6px; animation:pulse 1.5s infinite; }
+  @keyframes pulse { 50% { opacity:.3; } }
+  main { flex:1; display:grid; grid-template-columns: 1fr 380px; min-height:0; }
+  #map { height:100%; }
+  aside { border-left:1px solid var(--line); display:flex; flex-direction:column; min-height:0; background:var(--panel); }
+  .sim { padding:12px; border-bottom:1px solid var(--line); }
+  .sim textarea { width:100%; height:64px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px; font:inherit; font-size:13px; resize:vertical; }
+  .row { display:flex; gap:6px; margin-top:6px; flex-wrap:wrap; }
+  button, select { background:#1f6feb; color:white; border:0; border-radius:6px; padding:6px 10px; font:inherit; font-size:13px; cursor:pointer; }
+  button.ghost, select { background:var(--bg); border:1px solid var(--line); color:var(--text); }
+  button:disabled { opacity:.5; }
+  .filters { padding:8px 12px; border-bottom:1px solid var(--line); display:flex; gap:6px; }
+  #list { overflow-y:auto; flex:1; }
+  .card { padding:10px 12px; border-bottom:1px solid var(--line); cursor:pointer; border-left:4px solid var(--low); }
+  .card:hover { background:#1b2836; }
+  .card.CRITICAL { border-left-color:var(--crit); } .card.HIGH { border-left-color:var(--high); } .card.MODERATE { border-left-color:var(--mod); }
+  .card.flash { animation:flash 2s; } @keyframes flash { from { background:#3b2a12; } }
+  .card .top { display:flex; justify-content:space-between; font-size:11px; color:var(--muted); }
+  .card .sum { font-size:14px; margin:4px 0; }
+  .badge { font-size:10px; padding:1px 6px; border-radius:10px; background:var(--line); margin-right:4px; }
+  .badge.c { background:var(--crit); } .badge.h { background:var(--high); color:#111; }
+  #detail { position:fixed; inset:auto 16px 16px auto; width:min(440px, calc(100vw - 32px)); max-height:70vh; overflow:auto; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; z-index:1000; display:none; box-shadow:0 10px 40px #0008; }
+  #detail h3 { margin:0 0 6px; font-size:16px; } #detail .rep { background:var(--bg); border-radius:6px; padding:8px; margin-top:8px; font-size:12px; }
+  #detail .muted { color:var(--muted); font-size:12px; }
+  #toast { position:fixed; top:64px; left:50%; transform:translateX(-50%); background:var(--crit); color:white; padding:10px 18px; border-radius:8px; font-weight:600; display:none; z-index:2000; }
+  @media (max-width: 800px) { main { grid-template-columns:1fr; grid-template-rows: 45vh 1fr; } aside { border-left:0; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Report <span>Kwara</span> · Command Centre</h1>
+  <span style="font-size:12px;color:var(--muted)"><span class="live"></span>Live</span>
+  <div class="stats">
+    <div class="stat"><b id="sOpen">0</b>open</div>
+    <div class="stat"><b id="sCrit" style="color:var(--crit)">0</b>critical</div>
+    <div class="stat"><b id="sReports">0</b>calls</div>
+    <div class="stat"><b id="sLga">0</b>LGAs</div>
+  </div>
+</header>
+<main>
+  <div id="map"></div>
+  <aside>
+    <div class="sim">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:4px">Simulate a citizen call (transcript)</div>
+      <textarea id="tx" placeholder="Type what a caller would say…"></textarea>
+      <div class="row">
+        <select id="samples"><option value="">Sample calls…</option></select>
+        <button id="send">Submit report</button>
+        <button class="ghost" id="burst" title="Sends 5 calls about the same crash to show deduplication">Demo: 5 callers</button>
+      </div>
+    </div>
+    <div class="filters">
+      <select id="fCat"><option value="">All categories</option><option>SECURITY</option><option>ACCIDENT_MEDICAL</option><option>INFRASTRUCTURE</option></select>
+      <select id="fStatus"><option value="">Active</option><option>OPEN</option><option>DISPATCHED</option><option>RESOLVED</option></select>
+    </div>
+    <div id="list"></div>
+  </aside>
+</main>
+<div id="detail"></div>
+<div id="toast"></div>
+<script>
+const SAMPLES = [
+  "E jowo, moto ti ko lu ara won ni Bode Saadu junction bayi, awon eyan ti fara pa gan!",
+  "Abeg una help us, some men wey carry gun don enter Kosubosu village dem dey kidnap people now now",
+  "The borehole for Tsaragi primary school don spoil for two weeks, children no get water",
+  "Fire dey burn for Oja Oba market, the thing don spread to three shops",
+  "Transformer fall down for Tanke near the junction, wire dey for road",
+  "The PHC in Omu-Aran has no nurse since last month, pregnant women are suffering",
+  "Ina n jo ni ile kan ni Offa, e jowo e ran awon panapana",
+  "hello hello… sorry wrong number",
+];
+const COLORS = { CRITICAL:'#ef4444', HIGH:'#f59e0b', MODERATE:'#3b82f6', LOW:'#64748b' };
+const ICON = { SECURITY:'🛡️', ACCIDENT_MEDICAL:'🚑', INFRASTRUCTURE:'🛠️', SPAM_UNCLEAR:'❔' };
+const map = L.map('map').setView([8.9, 4.7], 8);
+L.tileLayer('https://{s}.basemap.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+  attribution:'&copy; OpenStreetMap &copy; CARTO', maxZoom:18 }).addTo(map);
+const incidents = new Map(), markers = new Map();
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ago = t => { const s = Date.now()/1000 - t; return s<60?'just now':s<3600?Math.floor(s/60)+'m ago':Math.floor(s/3600)+'h ago'; };
+
+SAMPLES.forEach((s,i) => $('samples').add(new Option(s.slice(0,40)+'…', i)));
+$('samples').onchange = e => { if (e.target.value!=='') $('tx').value = SAMPLES[e.target.value]; };
+
+function upsert(inc, isNew) {
+  incidents.set(inc.id, inc);
+  const r = 8 + Math.min(inc.report_count, 15) * 1.5;
+  const style = { radius:r, color:COLORS[inc.urgency], fillColor:COLORS[inc.urgency], fillOpacity: inc.status==='RESOLVED'?0.2:0.7, weight:2 };
+  let m = markers.get(inc.id);
+  if (!m) { m = L.circleMarker([inc.lat, inc.lng], style).addTo(map); m.on('click', () => showDetail(inc.id)); markers.set(inc.id, m); }
+  else m.setStyle(style).setRadius(r);
+  m.bindTooltip(`${ICON[inc.category]} ${esc(inc.summary)} (${inc.report_count})`);
+  if (inc.status === 'DISMISSED') { map.removeLayer(m); markers.delete(inc.id); }
+  if (isNew && inc.urgency === 'CRITICAL') {
+    $('toast').textContent = `🚨 CRITICAL: ${inc.summary} — ${inc.lga}`; $('toast').style.display='block';
+    setTimeout(() => $('toast').style.display='none', 5000);
+    map.flyTo([inc.lat, inc.lng], 11);
+  }
+  render(inc.id);
+}
+
+function render(flashId) {
+  const cat = $('fCat').value, st = $('fStatus').value;
+  const items = [...incidents.values()].filter(i => i.status!=='DISMISSED' && (!cat||i.category===cat) && (st ? i.status===st : i.status!=='RESOLVED'))
+    .sort((a,b) => ({CRITICAL:3,HIGH:2,MODERATE:1,LOW:0}[b.urgency] - {CRITICAL:3,HIGH:2,MODERATE:1,LOW:0}[a.urgency]) || b.updated_at - a.updated_at);
+  $('list').innerHTML = items.map(i => `
+    <div class="card ${i.urgency} ${i.id===flashId?'flash':''}" onclick="showDetail(${i.id})">
+      <div class="top"><span>#${i.id} · ${esc(i.lga)} · ${esc(i.landmark)}</span><span>${ago(i.updated_at)}</span></div>
+      <div class="sum">${ICON[i.category]} ${esc(i.summary)}</div>
+      <span class="badge ${i.urgency==='CRITICAL'?'c':i.urgency==='HIGH'?'h':''}">${i.urgency}</span>
+      <span class="badge">${i.status}</span><span class="badge">📞 ${i.report_count}</span><span class="badge">trust ${i.trust_score}</span>
+    </div>`).join('') || '<div style="padding:16px;color:var(--muted)">No incidents yet. Submit a sample call above.</div>';
+  const all = [...incidents.values()].filter(i => i.status!=='DISMISSED');
+  $('sOpen').textContent = all.filter(i => i.status==='OPEN').length;
+  $('sCrit').textContent = all.filter(i => i.urgency==='CRITICAL' && i.status!=='RESOLVED').length;
+  $('sReports').textContent = all.reduce((a,i) => a+i.report_count, 0);
+  $('sLga').textContent = new Set(all.map(i => i.lga)).size;
+}
+$('fCat').onchange = $('fStatus').onchange = () => render();
+
+async function showDetail(id) {
+  const d = await fetch(`/api/incidents/${id}`).then(r => r.json());
+  map.flyTo([d.lat, d.lng], 12);
+  $('detail').style.display = 'block';
+  $('detail').innerHTML = `
+    <div style="display:flex;justify-content:space-between"><h3>${ICON[d.category]} #${d.id} ${esc(d.summary)}</h3><button class="ghost" onclick="$('detail').style.display='none'">✕</button></div>
+    <div class="muted">${d.urgency} · ${d.category} · ${esc(d.landmark)}, ${esc(d.lga)} LGA</div>
+    <div style="margin:8px 0;font-size:13px">➡️ <b>${esc(d.agency)}</b>${d.needs_verification?' <span class="badge">needs community verification</span>':''}</div>
+    <div class="row">${['DISPATCHED','RESOLVED','DISMISSED'].map(s => `<button class="ghost" onclick="setStatus(${d.id},'${s}')">${s}</button>`).join('')}</div>
+    <div class="muted" style="margin-top:10px">${d.reports.length} report(s)</div>
+    ${d.reports.map(r => `<div class="rep"><div class="muted">${r.channel} · ${esc(r.caller)||'anon'} · ${esc(r.ticket.detected_language)} · ${r.engine}</div>
+      <div>“${esc(r.transcript)}”</div><div class="muted">EN: ${esc(r.ticket.english_translation)}</div>
+      <div class="muted">🔊 Reply: ${esc(r.ticket.citizen_reply_audio_script)}</div></div>`).join('')}`;
+}
+async function setStatus(id, s) {
+  const d = await fetch(`/api/incidents/${id}/status?status=${s}`, {method:'POST'}).then(r => r.json());
+  delete d.reports; upsert(d, false);
+  if (s === 'DISMISSED') $('detail').style.display = 'none'; else showDetail(id);
+}
+
+async function submit(text, caller='') {
+  const r = await fetch('/api/report', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({transcript:text, channel:'web-demo', caller})});
+  if (!r.ok) { alert('Error: ' + await r.text()); return; }
+  const d = await r.json(); upsert(d.incident, d.is_new);
+}
+$('send').onclick = async () => { const t = $('tx').value.trim(); if (!t) return; $('send').disabled = true; await submit(t); $('send').disabled = false; $('tx').value=''; };
+$('burst').onclick = async () => {
+  $('burst').disabled = true;
+  const calls = ["Accident for Jebba bridge, trailer don hit bus, plenty people wound",
+    "Moto ti dani ni Jebba, bus ati trailer, e jowo e wa ni kiakia",
+    "There's a crash on Jebba bridge, a bus and a lorry, people are trapped",
+    "Jebba accident oo, blood everywhere, abeg send ambulance",
+    "Hatsari a gadar Jebba, mutane sun ji rauni"];
+  for (const [i,c] of calls.entries()) await submit(c, `+23480000000${i}`);
+  $('burst').disabled = false;
+};
+
+// Live updates: Supabase Realtime when configured, otherwise polling.
+let loaded = false;
+async function refresh() {
+  const list = await fetch('/api/incidents').then(r => r.json());
+  list.forEach(i => upsert(i, loaded && !incidents.has(i.id)));
+  loaded = true; render();
+}
+(async () => {
+  await refresh();
+  const cfg = await fetch('/api/config').then(r => r.json()).catch(() => ({}));
+  if (cfg.supabase_url && cfg.supabase_anon_key) {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js';
+    s.onload = () => {
+      const sb = supabase.createClient(cfg.supabase_url, cfg.supabase_anon_key);
+      sb.channel('incidents').on('postgres_changes', { event: '*', schema: 'public', table: 'incidents' },
+        p => { if (p.new && p.new.id) upsert(normalize(p.new), p.eventType === 'INSERT'); }).subscribe();
+    };
+    s.onerror = () => setInterval(refresh, 4000);
+    document.head.appendChild(s);
+    setInterval(refresh, 60000); // safety net
+  } else {
+    setInterval(refresh, 4000);
+  }
+})();
+// Realtime rows carry ISO timestamps; the API returns epoch seconds.
+function normalize(i) { for (const k of ['created_at','updated_at']) if (typeof i[k] === 'string') i[k] = Date.parse(i[k]) / 1000; return i; }
+setInterval(() => render(), 30000);
+</script>
+</body>
+</html>

@@ -1,0 +1,68 @@
+# Report Kwara
+
+A voice-first emergency and civic reporting system for Kwara State. A caller speaks in any language. Claude triages the report, nearby duplicate reports merge into one incident, the right agency gets an SMS, and the incident appears on a live map.
+
+```
+Feature phone ──► Africa's Talking Voice ──► /voice/callback (records the call)
+WhatsApp voice/text ──► /whatsapp/webhook             │
+                                                       ▼
+                              Whisper speech-to-text ──► Claude triage (JSON ticket)
+                                                       ▼
+             500 m / 2 h dedup + trust scoring (Supabase Postgres + PostGIS)
+                                       ▼                          ▼
+                Africa's Talking SMS to responders    Supabase Realtime ──► live Leaflet dashboard
+```
+
+## Run it
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+cp .env.example .env        # add ANTHROPIC_API_KEY at minimum
+.venv/bin/uvicorn app.main:app --reload --port 8000
+```
+
+Open http://localhost:8000. Use **Sample calls**, or **Demo: 5 callers** to show 5 calls merging into one incident.
+
+Without `DATABASE_URL`, data is stored in a local SQLite file, which is handy for offline demos. If `ANTHROPIC_API_KEY` isn't set, or Claude can't be reached, an offline keyword engine takes over so reports are never lost. The dashboard shows which engine handled each report.
+
+## Deploy (Vercel + Supabase)
+
+1. **Supabase**: create a project. Open **Connect**, copy the *Transaction pooler* URI (port 6543) into `DATABASE_URL`, and copy the Project URL and anon key into `SUPABASE_URL` and `SUPABASE_ANON_KEY`. Then apply the schema:
+   ```bash
+   set -a; . ./.env; set +a; psql "$DATABASE_URL" -f supabase/schema.sql
+   ```
+2. **Vercel**: `vercel link`, add every variable from `.env` with `vercel env add NAME production`, then `vercel --prod`. `index.py` is the FastAPI entrypoint, and `public/` is served from the CDN.
+3. Set `PUBLIC_URL` to the Vercel URL. Use it for the Africa's Talking and WhatsApp webhooks below.
+
+## Connect real phones (hackathon setup)
+
+1. Use the Vercel URL. For local testing, run `ngrok http 8000` and set `PUBLIC_URL` to the ngrok URL.
+2. **Africa's Talking**: get a voice number and set its callback URL to `PUBLIC_URL/voice/callback`. Add `AT_USERNAME`, `AT_API_KEY` and the responder numbers.
+3. **WhatsApp Cloud API**: set the webhook to `PUBLIC_URL/whatsapp/webhook` with verify token `WHATSAPP_VERIFY_TOKEN`, and subscribe to `messages`.
+4. **Whisper**: set `OPENAI_API_KEY` so voice recordings get transcribed.
+
+## API
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/report` | `{"transcript": "...", "caller": "+234..."}`: run the full pipeline |
+| GET | `/api/incidents` | List active incidents |
+| GET | `/api/incidents/{id}` | Incident with all of its merged reports |
+| POST | `/api/incidents/{id}/status?status=DISPATCHED` | OPEN, DISPATCHED, RESOLVED or DISMISSED |
+| GET | `/api/config` | Public Supabase URL and anon key for the dashboard's Realtime connection |
+
+## Files
+
+- `app/triage.py`: Claude system prompt, structured output schema, offline fallback
+- `app/db.py`: storage (Supabase/PostGIS or SQLite), deduplication and trust scoring
+- `supabase/schema.sql`: tables, PostGIS index, row-level security and Realtime
+- `index.py`: Vercel entrypoint
+- `app/channels.py`: Whisper, Africa's Talking SMS, WhatsApp
+- `app/kwara.py`: the 16 LGAs and landmark coordinates
+- `public/index.html`: command dashboard
+
+## Production next steps
+
+- Ignore repeated WhatsApp webhook deliveries by tracking message IDs.
+- Use YarnGPT or pre-recorded native audio for spoken replies in Yoruba, Nupe and Hausa.
+- Add dashboard login for Ministry and agency staff.

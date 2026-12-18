@@ -1,0 +1,9 @@
+.venv/
+.env
+.env.*
+!.env.example
+*.db
+__pycache__/
+.vercel
+rk.txt/
+.claude/

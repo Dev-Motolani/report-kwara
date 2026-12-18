@@ -1,0 +1,7 @@
+anthropic>=0.70
+fastapi
+uvicorn[standard]
+python-multipart
+httpx
+python-dotenv
+psycopg[binary]>=3.2
