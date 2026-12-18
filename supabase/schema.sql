@@ -1,5 +1,5 @@
 -- Report Kwara schema for Supabase (Postgres + PostGIS). Safe to re-run.
--- Departments are seeded by the app on first start (app/db.py DEFAULT_DEPARTMENTS).
+-- Departments are seeded by the app on first start if the table is empty (app/db.py DEFAULT_DEPARTMENTS).
 create extension if not exists postgis with schema extensions;
 
 -- ---------- departments: every agency/ministry onboarded onto the platform ----------
@@ -87,6 +87,7 @@ alter table public.staff drop constraint if exists staff_role_check;
 alter table public.staff add constraint staff_role_check check (role in ('admin', 'agent'));
 alter table public.staff drop constraint if exists staff_agent_has_department;
 alter table public.staff add constraint staff_agent_has_department check (role = 'admin' or department_id is not null);
+create index if not exists staff_department_idx on public.staff (department_id);  -- escalation looks staff up by department
 
 -- ---------- helper functions used by RLS ----------
 create or replace function public.is_staff() returns boolean
@@ -101,6 +102,10 @@ create or replace function public.my_department() returns text
 language sql stable security definer set search_path = public as $$
   select department_id from public.staff where user_id = auth.uid();
 $$;
+
+-- only signed-in users need these (inside RLS policies); not callable anonymously
+revoke execute on function public.is_staff(), public.is_admin(), public.my_department() from public, anon;
+grant execute on function public.is_staff(), public.is_admin(), public.my_department() to authenticated;
 
 -- ---------- Row Level Security ----------
 -- The backend connects as the postgres role (bypasses RLS) and enforces the same rules in the API.
@@ -128,7 +133,15 @@ create policy "department reads own assignments" on public.incident_assignments 
 
 drop policy if exists "staff read departments" on public.departments;
 create policy "staff read departments" on public.departments for select to authenticated using (public.is_staff());
--- reports (caller phone numbers) and staff: no browser access at all; served only through the API.
+
+-- ---------- browser privileges (explicit, so old and new Supabase projects end up identical) ----------
+-- Browsers only ever read, and only through the policies above. Signed-in staff need SELECT on incidents and
+-- incident_assignments for Realtime to deliver changes. Duty phone numbers (departments.alert_phone),
+-- reports (caller phone numbers) and staff are never readable from a browser; the API serves them.
+revoke all on public.departments, public.incidents, public.reports, public.incident_assignments, public.staff
+  from anon, authenticated;
+grant select on public.incidents, public.incident_assignments to authenticated;
+grant select (id, name, handles, active, created_at) on public.departments to authenticated;
 
 -- ---------- Realtime ----------
 do $$ begin
