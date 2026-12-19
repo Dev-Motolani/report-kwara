@@ -127,7 +127,28 @@
   /* When the header wraps, keep the profile icon in the top-right corner instead of wherever the wrap puts it */
   header { position:relative; }
   @media (max-width: 1100px) { header:has(#who:not([hidden])) { padding-right:62px; } .profile { position:absolute; top:10px; right:16px; margin:0; } }
-  @media (max-width: 800px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows: 40vh minmax(0,1fr); } aside { border-left:0; } }
+  /* Phones and small tablets: the page scrolls as one column (map, then intake, filters and the full list) */
+  @media (max-width: 800px) {
+    body { height:auto; min-height:100vh; }
+    main { display:block; overflow:visible; }
+    #map { height:46vh; }
+    aside { border-left:0; }
+    #list { overflow:visible; }
+  }
+  /* Phones: a compact top bar, counters in one row that scrolls sideways */
+  @media (max-width: 640px) {
+    header { gap:8px 10px; padding:10px 12px; }
+    header:has(#who:not([hidden])) { padding-right:58px; }
+    .profile { top:8px; right:12px; }
+    header h1 { font-size:17px; }
+    #deptName { font-size:12px; }
+    .stats { margin-left:0; width:100%; flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; }
+    .stats::-webkit-scrollbar { display:none; }
+    .stat { flex:none; padding:3px 9px; }
+    .stat b { font-size:14px; }
+    header > button { padding:5px 9px; font-size:12px; }
+    #detail { inset:auto 8px 8px 8px; width:auto; max-height:82vh; }
+  }
 </style>
 </head>
 <body>
@@ -517,6 +538,7 @@ const CAT_LABEL = { SECURITY:'Security', ACCIDENT_MEDICAL:'Accident / medical', 
 const deptName = id => (departments.find(x => x.id === id) || {}).name || id;
 // Show what the system did with a report: the AI's reading, who was notified, and what the caller was told.
 function showResult(d) {
+  setTimeout(() => { if (innerWidth <= 800) $('result').scrollIntoView({ behavior:'smooth', block:'nearest' }); }, 50);
   const i = d.incident, t = d.ticket || {};
   const tasks = (i.assignments || []).filter(a => !d.is_new ? (d.added_departments || []).includes(a.department_id) : true);
   const head = i.status === 'DISMISSED' || t.category === 'SPAM_UNCLEAR' && !i.assignments.length
