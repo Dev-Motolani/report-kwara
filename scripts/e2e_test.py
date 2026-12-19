@@ -141,5 +141,67 @@ print("--- cron ---")
 check("cron without secret refused", c.post("/api/cron/escalate").status_code == 401)
 check("cron with secret works", c.post("/api/cron/escalate", headers={"Authorization": "Bearer test-cron"}).status_code == 200)
 
+print("--- staff accounts (Supabase Auth faked) ---")
+import uuid
+from app import staff as staff_admin
+auth.AUTH_ENABLED, auth.LOCKED = True, False
+ADMIN_ID = str(uuid.uuid4())
+users = {ADMIN_ID: {"id": ADMIN_ID, "email": "boss@kwara.test", "password": "x", "user_metadata": {}}}
+tokens = {"tok-admin": ADMIN_ID}
+async def fake_fetch_user(token):
+    uid = tokens.get(token); return users.get(uid) if uid else None
+auth._fetch_user = fake_fetch_user
+class R:
+    def __init__(self, code, body=None): self.status_code, self._b = code, body or {}
+    def json(self): return self._b
+async def fake_admin(method, path, body=None):
+    ok, why = staff_admin.can_manage()
+    if not ok: raise M.HTTPException(503, why)
+    if method == "GET": return R(200, {"users": list(users.values())})
+    if method == "POST":
+        if any(u["email"] == body["email"] for u in users.values()): return R(422, {"msg": "email_exists"})
+        uid = str(uuid.uuid4()); users[uid] = {"id": uid, "email": body["email"], "password": body["password"],
+                                               "user_metadata": body["user_metadata"]}; return R(200, users[uid])
+    uid = path.split("/")[1]
+    if method == "PUT": users[uid].update(password=body["password"], user_metadata=body["user_metadata"]); return R(200, users[uid])
+    if method == "DELETE": users.pop(uid, None); return R(200)
+staff_admin._admin = fake_admin
+db.upsert_staff(ADMIN_ID, "admin", None, "boss@kwara.test", None)
+A = {"Authorization": "Bearer tok-admin"}
+staff_admin._KEY = ""
+r = c.get("/api/staff", headers=A).json()
+check("without the secret key: list works, creating is off with a clear reason", r["can_create"] is False and "SUPABASE_SECRET_KEY" in r["reason"])
+check("without the secret key: create refused", c.post("/api/staff", headers=A, json={"email": "a@b.ng", "role": "agent", "department_id": "fire"}).status_code == 503)
+staff_admin._KEY = "sb_secret_fake"
+check("signed-out request refused", c.get("/api/staff").status_code == 401)
+r = c.post("/api/staff", headers=A, json={"email": "Officer@Fire.kw.gov.ng", "role": "agent", "department_id": "fire", "phone": "0803 111 2222"})
+d = r.json()
+pw = d.get("temp_password") or ""
+check("officer account created with a temporary password", r.status_code == 200 and len(pw) == 14 and any(ch.isupper() for ch in pw) and any(ch.isdigit() for ch in pw), str(d)[:200])
+check("email lower-cased, department and phone saved", d["staff"]["email"] == "officer@fire.kw.gov.ng" and d["staff"]["department_id"] == "fire" and d["staff"]["phone"] == "+2348031112222")
+fire_id = d["staff"]["user_id"]
+check("new account must change its password", users[fire_id]["user_metadata"].get("must_change_password") is True)
+check("adding the same person twice refused", c.post("/api/staff", headers=A, json={"email": "officer@fire.kw.gov.ng", "role": "agent", "department_id": "fire"}).status_code == 409)
+check("officer without a department refused", c.post("/api/staff", headers=A, json={"email": "x@y.ng", "role": "agent"}).status_code == 400)
+users["pre"] = {"id": str(uuid.uuid4()), "email": "existing@police.ng", "password": "old", "user_metadata": {}}
+r = c.post("/api/staff", headers=A, json={"email": "existing@police.ng", "role": "agent", "department_id": "police"}).json()
+check("existing Supabase account linked, no password issued", r["existing_account"] and r["temp_password"] is None)
+tokens["tok-fire"] = fire_id
+me_ = c.get("/api/me", headers={"Authorization": "Bearer tok-fire"}).json()
+check("new officer signs in and lands in the fire department", me_.get("department_id") == "fire" and me_.get("role") == "agent", str(me_))
+check("officer cannot open the staff panel", c.get("/api/staff", headers={"Authorization": "Bearer tok-fire"}).status_code == 403)
+r = c.patch(f"/api/staff/{fire_id}", headers=A, json={"role": "agent", "department_id": "police"})
+check("moved to another department", r.status_code == 200 and r.json()["department_id"] == "police")
+check("move takes effect at once", c.get("/api/me", headers={"Authorization": "Bearer tok-fire"}).json()["department_id"] == "police")
+r = c.post(f"/api/staff/{fire_id}/password", headers=A).json()
+check("new temporary password issued", users[fire_id]["password"] == r["temp_password"] and r["temp_password"] != pw)
+check("admin cannot demote themselves", c.patch(f"/api/staff/{ADMIN_ID}", headers=A, json={"role": "agent", "department_id": "fire"}).status_code == 400)
+check("admin cannot remove themselves", c.delete(f"/api/staff/{ADMIN_ID}", headers=A).status_code == 400)
+check("bad id refused", c.delete("/api/staff/not-a-uuid", headers=A).status_code == 422)
+r = c.delete(f"/api/staff/{fire_id}", headers=A)
+check("removed: sign-in deleted", r.status_code == 200 and fire_id not in users)
+check("removed person loses access immediately", c.get("/api/me", headers={"Authorization": "Bearer tok-fire"}).status_code in (401, 403))
+auth.AUTH_ENABLED = False
+
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)

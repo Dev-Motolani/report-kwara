@@ -20,11 +20,12 @@ load_dotenv()
 from typing import Literal  # noqa: E402
 
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Query, Request  # noqa: E402
+from fastapi import Path as PathParam  # noqa: E402
 from fastapi.responses import FileResponse, PlainTextResponse, Response  # noqa: E402
 from xml.sax.saxutils import escape as xml_escape  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
-from . import auth, channels, db, geocode  # noqa: E402
+from . import auth, channels, db, geocode, staff as staff_admin  # noqa: E402
 from .kwara import locate  # noqa: E402
 from . import demo, voice  # noqa: E402
 from .triage import clean_assignments, triage, triage_audio  # noqa: E402
@@ -215,6 +216,115 @@ def edit_department(dept_id: str, body: DepartmentUpdate, staff: dict = Depends(
     if not d:
         raise HTTPException(404, "Department not found")
     return d
+
+
+# ---------- staff: who can sign in, and to which department ----------
+UUID = r"^[0-9a-fA-F-]{36}$"
+
+
+class NewStaff(BaseModel):
+    email: str = Field(pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$", max_length=200)
+    role: Literal["admin", "agent"] = "agent"
+    department_id: str | None = None
+    phone: str | None = Field(default=None, pattern=PHONES + "|^$")
+
+
+class StaffUpdate(BaseModel):
+    role: Literal["admin", "agent"] | None = None
+    department_id: str | None = None
+    phone: str | None = Field(default=None, pattern=PHONES + "|^$")
+
+
+def _check_department(role: str, department_id: str | None) -> str | None:
+    if role == "admin":
+        return None  # the command centre sees everything
+    if not department_id or department_id not in {d["id"] for d in db.list_departments(active_only=False)}:
+        raise HTTPException(400, "Choose the department this person works for")
+    return department_id
+
+
+def _staff_row(user_id: str) -> dict:
+    row = next((s for s in db.list_staff() if s["user_id"] == user_id), None)
+    if not row:
+        raise HTTPException(404, "Not on the staff list")
+    return row
+
+
+@app.get("/api/staff")
+def list_staff(staff: dict = Depends(auth.require_admin)):
+    ok, why = staff_admin.can_manage()
+    return {"staff": db.list_staff(), "can_create": ok, "reason": why, "me": staff["id"]}
+
+
+@app.post("/api/staff")
+async def add_staff(body: NewStaff, staff: dict = Depends(auth.require_admin)):
+    """Create a sign-in for a department officer or command-centre admin. Returns a temporary password ONCE; the
+    person picks their own at first sign-in. An existing Supabase account with that email is linked instead."""
+    email = body.email.strip().lower()
+    dept = _check_department(body.role, body.department_id)
+    phone = _phones(body.phone)
+    if any((s["email"] or "").lower() == email for s in db.list_staff()):
+        raise HTTPException(409, f"{email} is already on the staff list. Change their department below instead.")
+    user = await staff_admin.find_user(email)
+    password = None
+    if not user:
+        password = staff_admin.temp_password()
+        user = await staff_admin.create_user(email, password)
+    try:
+        await asyncio.to_thread(db.upsert_staff, user["id"], body.role, dept, email, phone)
+    except Exception:
+        if password:  # don't leave an orphan account that nobody knows about
+            await staff_admin.delete_user(user["id"])
+        raise
+    log.info("Staff added by %s: %s as %s %s", staff["email"], email, body.role, dept or "")
+    return {"staff": _staff_row(user["id"]), "temp_password": password, "existing_account": password is None}
+
+
+def _guard_last_admin(user_id: str, staff: dict, demoting: bool):
+    if user_id == staff["id"]:
+        raise HTTPException(400, "You can't remove yourself or change your own role. Ask another admin.")
+    target = _staff_row(user_id)
+    if demoting and target["role"] == "admin" and db.count_admins() <= 1:
+        raise HTTPException(400, "This is the last command-centre admin")
+    return target
+
+
+@app.patch("/api/staff/{user_id}")
+def edit_staff(body: StaffUpdate, user_id: str = PathParam(pattern=UUID), staff: dict = Depends(auth.require_admin)):
+    fields = body.model_dump(exclude_unset=True)
+    target = _staff_row(user_id)
+    role = fields.get("role", target["role"])
+    if "role" in fields or "department_id" in fields:
+        _guard_last_admin(user_id, staff, demoting=role != "admin")
+        fields["role"] = role
+        fields["department_id"] = _check_department(role, fields.get("department_id", target["department_id"]))
+    if "phone" in fields:
+        fields["phone"] = _phones(fields["phone"])
+    db.update_staff(user_id, fields)
+    return _staff_row(user_id)
+
+
+@app.delete("/api/staff/{user_id}")
+async def remove_staff(user_id: str = PathParam(pattern=UUID), staff: dict = Depends(auth.require_admin)):
+    """Take away someone's access at once (every request checks the staff list) and delete their sign-in."""
+    target = _guard_last_admin(user_id, staff, demoting=True)
+    await asyncio.to_thread(db.delete_staff, user_id)
+    if staff_admin.can_manage()[0]:
+        await staff_admin.delete_user(user_id)
+    log.info("Staff removed by %s: %s", staff["email"], target["email"])
+    return {"removed": user_id}
+
+
+@app.post("/api/staff/{user_id}/password")
+async def reset_staff_password(user_id: str = PathParam(pattern=UUID), staff: dict = Depends(auth.require_admin)):
+    """A new temporary password for someone who forgot theirs (they choose their own again at next sign-in)."""
+    if user_id == staff["id"]:
+        raise HTTPException(400, "Use 'Forgot password?' on the sign-in page for your own account")
+    target = _staff_row(user_id)
+    password = staff_admin.temp_password()
+    await staff_admin.set_password(user_id, password)
+    log.info("Temporary password issued by %s for %s", staff["email"], target["email"])
+    return {"temp_password": password, "email": target["email"]}
 
 
 # ---------- escalation: CRITICAL/HIGH work nobody has acknowledged ----------

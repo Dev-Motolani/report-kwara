@@ -75,6 +75,16 @@
   #setpw input { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:9px; font:inherit; }
   #depts { background:#0f1720e6; }
   #depts .panel { width:min(560px, 100%); max-height:90vh; overflow:auto; }
+  #staff { background:#0f1720e6; }
+  #staff [hidden] { display:none !important; }
+  #staff .panel { width:min(640px, 100%); max-height:92vh; overflow:auto; }
+  #staff h4 { margin:6px 0 0; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .srow { display:flex; gap:10px; align-items:center; padding:10px 0; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  .srow .who { flex:1 1 220px; min-width:0; }
+  .srow .who b { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; }
+  .srow select { flex:1 1 180px; }
+  .creds { background:#0d2818; border:1px solid #15803d; border-radius:8px; padding:12px; font-size:13px; }
+  .creds code { font-size:15px; background:var(--bg); padding:2px 8px; border-radius:4px; user-select:all; }
   #demo { background:#0f1720e6; }
   #demo .panel { width:min(640px, 100%); max-height:92vh; overflow:auto; }
   #demo h4 { margin:6px 0 0; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
@@ -129,6 +139,7 @@
   <button class="ghost" id="alertBtn" title="Sound and desktop notification when critical work arrives">🔔 Turn on alerts</button>
   <button class="ghost admin-only" id="demoBtn" title="Schedule scripted callers for a pitch or rehearsal">🎬 Demo</button>
   <button class="ghost admin-only" id="deptBtn">Departments</button>
+  <button class="ghost admin-only" id="staffBtn" title="Who can sign in, and which department they see">👥 Staff</button>
   <div id="who" class="profile" hidden>
     <button id="profileBtn" class="avatar" aria-haspopup="menu" aria-expanded="false" aria-controls="profileMenu" title="Your account"></button>
     <div id="profileMenu" class="menu" role="menu" hidden>
@@ -176,6 +187,28 @@
       <button type="submit">Add department</button>
       <p id="deptErr" class="muted" role="alert"></p>
     </form>
+  </div>
+</div>
+
+<div id="staff" class="overlay" hidden>
+  <div class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0">👥 Staff</h3><button class="ghost" id="staffClose" aria-label="Close">✕</button></div>
+    <p class="muted" style="margin:0">Department officers see only their department's incidents. Command-centre admins see everything and manage departments and staff. Removing someone takes their access away immediately.</p>
+    <h4>Add a person</h4>
+    <div id="staffWarn" class="box" hidden style="border-color:var(--high)"></div>
+    <form id="staffForm" style="padding:0;border:0;background:none;width:100%;display:flex;flex-direction:column;gap:10px">
+      <label>Email<input type="email" id="sEmail" required autocomplete="off" placeholder="officer@ministry.kw.gov.ng" style="background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:8px;font:inherit;font-size:13px"></label>
+      <div class="row" style="margin:0">
+        <label style="flex:1;min-width:150px">Role<select id="sRole"><option value="agent">Department officer</option><option value="admin">Command centre admin</option></select></label>
+        <label style="flex:2;min-width:200px" id="sDeptWrap">Department<select id="sDept"></select></label>
+      </div>
+      <label>Phone for overdue alerts (optional)<input type="text" id="sPhone" placeholder="+2348031234567"></label>
+      <button type="submit" id="staffAdd">Create account</button>
+      <p id="staffErr" class="muted" role="alert" style="margin:0;min-height:1em"></p>
+    </form>
+    <div id="staffCreds"></div>
+    <h4 id="staffCount">People</h4>
+    <div id="staffList"><p class="muted">Loading…</p></div>
   </div>
 </div>
 
@@ -555,6 +588,90 @@ async function savePhone(id) {
 }
 $('deptBtn').onclick = () => { renderDepts(); $('depts').hidden = false; };
 
+// ---------- staff (command centre) ----------
+let staffState = null;
+const deptOptions = sel => departments.filter(d => d.active || d.id === sel)
+  .map(d => `<option value="${esc(d.id)}" ${d.id === sel ? 'selected' : ''}>${esc(d.name)}</option>`).join('');
+const roleValue = s => s.role === 'admin' ? 'admin' : 'dept:' + s.department_id;
+function lastSeen(s) {
+  if (s.last_sign_in_at && !s.must_change_password) return `signed in ${ago(s.last_sign_in_at)}`;
+  if (s.last_sign_in_at) return '<span style="color:var(--high)">has not chosen a password yet</span>';
+  return staffState && staffState.can_create ? '<span style="color:var(--high)">never signed in</span>' : '';
+}
+async function loadStaff() {
+  try { staffState = await api('/api/staff').then(r => r.json()); }
+  catch (e) { $('staffList').innerHTML = `<p class="muted">${esc(e.message)}</p>`; return; }
+  $('staffWarn').hidden = staffState.can_create; $('staffWarn').textContent = staffState.reason || '';
+  $('staffAdd').disabled = !staffState.can_create;
+  const list = staffState.staff;
+  $('staffCount').textContent = `People (${list.length})`;
+  $('staffList').innerHTML = list.map(s => {
+    const self = s.user_id === staffState.me;
+    return `<div class="srow">
+      <div class="who"><b title="${esc(s.email)}">${esc(s.email || s.user_id)}${self ? ' <span class="badge">you</span>' : ''}</b>
+        <span class="muted">${s.phone ? '📱 ' + esc(s.phone) + ' · ' : ''}${lastSeen(s)}</span></div>
+      <select aria-label="Role for ${esc(s.email)}" ${self ? 'disabled title="Ask another admin to change your role"' : ''} onchange="changeStaff('${s.user_id}', this)">
+        <option value="admin" ${s.role === 'admin' ? 'selected' : ''}>Command centre admin</option>
+        <optgroup label="Department officer">${departments.filter(d => d.active || d.id === s.department_id).map(d =>
+          `<option value="dept:${esc(d.id)}" ${s.role !== 'admin' && d.id === s.department_id ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</optgroup>
+      </select>
+      ${self ? '' : `<span class="row" style="margin:0">
+        ${staffState.can_create ? `<button class="ghost" onclick="resetStaff('${s.user_id}', this)" title="Give them a new temporary password">New password</button>` : ''}
+        <button class="ghost" style="color:#f87171" onclick="removeStaff('${s.user_id}')">Remove</button></span>`}
+    </div>`;
+  }).join('') || '<p class="muted">Nobody yet.</p>';
+}
+function showCreds(email, password, title) {
+  const text = `Report Kwara staff sign-in\n${location.origin}\nEmail: ${email}\nTemporary password: ${password}\nYou will choose your own password when you first sign in.`;
+  $('staffCreds').innerHTML = `<div class="creds"><b>${esc(title)}</b>
+    <div style="margin:8px 0">Email: <b>${esc(email)}</b><br>Temporary password: <code>${esc(password)}</code></div>
+    <div class="muted" style="margin-bottom:8px">Give these to them privately (in person or by phone). This password is shown only once; they will choose their own at first sign-in.</div>
+    <div class="row" style="margin:0"><button id="credsCopy">Copy sign-in details</button><button class="ghost" onclick="$('staffCreds').innerHTML=''">Done</button></div></div>`;
+  $('credsCopy').onclick = async () => {
+    try { await navigator.clipboard.writeText(text); $('credsCopy').textContent = 'Copied ✓'; }
+    catch { $('credsCopy').textContent = 'Copy failed: select the text above'; }
+  };
+  $('staffCreds').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+$('sRole').onchange = () => { $('sDeptWrap').hidden = $('sRole').value === 'admin'; };
+$('staffForm').onsubmit = async e => {
+  e.preventDefault(); $('staffErr').textContent = ''; $('staffCreds').innerHTML = '';
+  const role = $('sRole').value;
+  const body = { email: $('sEmail').value.trim(), role, department_id: role === 'admin' ? null : $('sDept').value, phone: $('sPhone').value.trim() || null };
+  busy($('staffAdd'), 'Creating…');
+  try {
+    const d = await api('/api/staff', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) }).then(r => r.json());
+    $('sEmail').value = ''; $('sPhone').value = '';
+    if (d.temp_password) showCreds(d.staff.email, d.temp_password, `✅ Account created for ${d.staff.email}`);
+    else $('staffCreds').innerHTML = `<div class="creds"><b>✅ ${esc(d.staff.email)} already had a sign-in, so it was linked.</b><div class="muted">They sign in with their existing password. If they don't know it, click New password next to their name.</div></div>`;
+    await loadStaff();
+  } catch (e) { if (!/unauthorized|forbidden/.test(e.message)) $('staffErr').textContent = /pattern/.test(e.message) ? 'Check the email and phone number.' : e.message; }
+  idle($('staffAdd'));
+};
+async function changeStaff(id, sel) {
+  const v = sel.value, body = v === 'admin' ? { role:'admin' } : { role:'agent', department_id: v.slice(5) };
+  try { await api(`/api/staff/${id}`, { method:'PATCH', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) }); }
+  catch (e) { if (!/unauthorized|forbidden/.test(e.message)) alert(e.message); }
+  loadStaff();
+}
+async function resetStaff(id, btn) {
+  const s = staffState.staff.find(x => x.user_id === id);
+  if (!confirm(`Give ${s.email} a new temporary password? Their current password stops working.`)) return;
+  btn.disabled = true;
+  try { const d = await api(`/api/staff/${id}/password`, { method:'POST' }).then(r => r.json()); showCreds(d.email, d.temp_password, `🔑 New password for ${d.email}`); }
+  catch (e) { if (!/unauthorized|forbidden/.test(e.message)) alert(e.message); }
+  btn.disabled = false; loadStaff();
+}
+async function removeStaff(id) {
+  const s = staffState.staff.find(x => x.user_id === id);
+  if (!confirm(`Remove ${s.email}? They lose access immediately and their sign-in is deleted. You can add them again later.`)) return;
+  try { await api(`/api/staff/${id}`, { method:'DELETE' }); }
+  catch (e) { if (!/unauthorized|forbidden/.test(e.message)) alert(e.message); }
+  loadStaff();
+}
+$('staffBtn').onclick = () => { $('sDept').innerHTML = deptOptions(); $('staffCreds').innerHTML = ''; $('staffErr').textContent = ''; $('staff').hidden = false; loadStaff(); };
+$('staffClose').onclick = () => { $('staff').hidden = true; $('staffCreds').innerHTML = ''; };
+
 // ---------- demo callers (command centre) ----------
 let demoState = null, demoSkew = 0, demoBusy = false;
 const CH_ICON = { voice: '📞', sms: '💬', whatsapp: '🟢', web: '🖥️' };
@@ -697,7 +814,7 @@ $('loginForm').onsubmit = async e => {
   $('loginBtn').disabled = false;
   if (error) { $('loginErr').textContent = error.message; return; }
   $('password').value = '';
-  start();
+  const { data } = await sb.auth.getSession(); afterSignIn(data.session);
 };
 $('forgot').onclick = async e => {
   e.preventDefault();
@@ -712,7 +829,7 @@ $('setpwForm').onsubmit = async e => {
   e.preventDefault(); $('setpwErr').textContent = '';
   if ($('newPw').value !== $('newPw2').value) { $('setpwErr').textContent = 'The two passwords are different.'; return; }
   $('setpwBtn').disabled = true;
-  const { error } = await sb.auth.updateUser({ password: $('newPw').value });
+  const { error } = await sb.auth.updateUser({ password: $('newPw').value, data: { must_change_password: false } });
   $('setpwBtn').disabled = false;
   if (error) { $('setpwErr').textContent = error.message; return; }
   $('setpw').hidden = true; history.replaceState(null, '', location.pathname); start();
@@ -725,6 +842,14 @@ $('profileBtn').onclick = e => { e.stopPropagation(); toggleMenu(); };
 document.addEventListener('click', e => { if (!e.target.closest('#who')) toggleMenu(false); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('profileMenu').hidden) { toggleMenu(false); $('profileBtn').focus(); } });
 
+// Accounts made in the Staff panel start with a temporary password: the person picks their own before going in.
+function afterSignIn(session) {
+  if (session?.user?.user_metadata?.must_change_password) {
+    $('login').hidden = true; $('setpw').hidden = false;
+    $('setpw').querySelector('h2').textContent = 'Choose your own password';
+    $('setpw').querySelector('p').textContent = 'You signed in with a temporary password. Choose a new one (at least 10 characters) that only you know.';
+  } else start();
+}
 function loadScript(src) {
   return new Promise((ok, fail) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = fail; document.head.appendChild(s); });
 }
@@ -793,7 +918,7 @@ function stop() {
     const { data } = await sb.auth.getSession();
     if (linkError) { showLogin(linkError.replace(/\+/g, ' ') + '. Ask the command centre for a new link.'); history.replaceState(null, '', location.pathname); }
     else if (data.session && ['invite', 'recovery', 'signup'].includes(linkType)) { $('setpw').hidden = false; }
-    else if (data.session) start(); else showLogin();
+    else if (data.session) afterSignIn(data.session); else showLogin();
   } else if (cfg.auth_required) {
     showLogin(cfg.config_error || 'Sign-in is not configured on the server (SUPABASE_URL / SUPABASE_ANON_KEY).');
     $('loginBtn').disabled = true;

@@ -39,6 +39,7 @@ Paste the string from Supabase **Connect → Transaction pooler** (port 6543) wh
 | Name | Where to get it |
 |---|---|
 | `GEMINI_API_KEY` | aistudio.google.com/apikey |
+| `SUPABASE_SECRET_KEY` (recommended) | Supabase **Settings → API Keys → Secret key** (`sb_secret_…`). Lets admins create and remove staff sign-ins from **👥 Staff** in the dashboard. Server-only: never put it in `SUPABASE_ANON_KEY` |
 | `GOOGLE_PLACE_API` (optional) | Google Cloud console: enable **Places API (New)**, create an API key restricted to it. Gives exact map pins for places callers name; without it the built-in Kwara landmark list is used |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` | Twilio Console home page, "Account Info" |
 | `TWILIO_PHONE_NUMBER` | your Twilio number, e.g. `+15551234567` |
@@ -62,7 +63,7 @@ Twilio Console → **Phone Numbers → Manage → Active numbers** → your numb
 Every Twilio request is signature-checked with your auth token against `PUBLIC_URL`, so it must be exactly the address above.
 
 ### 8. Staff accounts
-Create each person in **Authentication → Users**, then link them in the SQL editor (see "Adding staff" below). Create yourself as `admin` first.
+Create yourself as `admin` first (see "Adding staff" below). After that, add everyone else from the dashboard: **👥 Staff → Add a person** (needs `SUPABASE_SECRET_KEY`). It creates the sign-in and shows a temporary password once; give it to the person privately, and they choose their own password when they first sign in. The same panel moves people between departments, issues a new temporary password, and removes access.
 
 ### 9. Try it
 Call the number, speak in Yoruba/Hausa/Igbo/Pidgin, and watch the incident appear on the dashboard. You should hear the reply in your language and get the same text by SMS.
@@ -110,7 +111,7 @@ If a department hasn't acknowledged a **CRITICAL** assignment within **3 minutes
 - **On the dashboard**: overdue work shows a flashing ⏰ badge. Click **🔔 Turn on alerts** for a sound and a desktop notification when new critical work arrives.
 - **Clock**: Supabase Cron calls `/api/cron/escalate` every 30 seconds (`supabase/cron.sql`). Locally the app checks every 30 s by itself.
 
-### Adding staff
+### Adding staff by hand (first admin, or without `SUPABASE_SECRET_KEY`)
 1. In Supabase, go to **Authentication → Providers → Email** and turn **off** "Allow new users to sign up".
 2. Under **Authentication → Users → Add user**, create the person's account.
 3. In the SQL Editor, link them to a department:
@@ -158,6 +159,7 @@ Twilio webhooks (signature-checked): `POST /voice/incoming`, `/voice/recorded`, 
 ## Files
 
 - `app/triage.py`: Gemini prompt, multi-department routing from text or call audio (only existing departments allowed), keyword fallback
+- `app/staff.py`: creates and removes staff sign-ins through the Supabase Auth admin API (👥 Staff)
 - `app/geocode.py`: Google Places lookup of the place a caller named, limited to Kwara State
 - `app/demo.py`: scripted demo callers for pitches (🎬 Demo in the command centre)
 - `app/voice.py`: Gemini text-to-speech for the greeting and replies, signed audio URLs

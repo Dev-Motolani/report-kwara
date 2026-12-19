@@ -215,6 +215,62 @@ def get_staff(user_id: str) -> dict | None:
         return dict(r) if r else None
 
 
+def list_staff() -> list[dict]:
+    """Everyone who can sign in, with their department. On Supabase, also when they last signed in."""
+    with conn() as c:
+        if USE_PG:
+            rows = c.execute("""SELECT s.user_id::text AS user_id, s.role, s.department_id, d.name AS department_name,
+                                       coalesce(u.email, s.email) AS email, s.phone, s.created_at,
+                                       u.last_sign_in_at,
+                                       coalesce((u.raw_user_meta_data->>'must_change_password')::boolean, false)
+                                         AS must_change_password
+                                FROM staff s LEFT JOIN departments d ON d.id = s.department_id
+                                LEFT JOIN auth.users u ON u.id = s.user_id
+                                ORDER BY s.role, d.name NULLS FIRST, email""").fetchall()
+        else:
+            rows = c.execute("""SELECT s.user_id, s.role, s.department_id, d.name AS department_name, s.email, s.phone,
+                                       s.created_at, NULL AS last_sign_in_at, 0 AS must_change_password
+                                FROM staff s LEFT JOIN departments d ON d.id = s.department_id
+                                ORDER BY s.role, d.name, s.email""").fetchall()
+        out = []
+        for r in rows:
+            d = _row(r)
+            if isinstance(d.get("last_sign_in_at"), datetime):
+                d["last_sign_in_at"] = d["last_sign_in_at"].timestamp()
+            d["must_change_password"] = bool(d.get("must_change_password"))
+            out.append(d)
+        return out
+
+
+def upsert_staff(user_id: str, role: str, department_id: str | None, email: str, phone: str | None) -> None:
+    with conn() as c:
+        _x(c, """INSERT INTO staff (user_id, role, department_id, email, phone, created_at)
+                 VALUES (%s,%s,%s,%s,%s,""" + ("now()" if USE_PG else "%s") + """)
+                 ON CONFLICT (user_id) DO UPDATE SET role=excluded.role, department_id=excluded.department_id,
+                   email=excluded.email, phone=excluded.phone""",
+           (user_id, role, department_id, email, phone) + (() if USE_PG else (time.time(),)))
+
+
+def update_staff(user_id: str, fields: dict) -> bool:
+    allowed = {k: v for k, v in fields.items() if k in ("role", "department_id", "phone")}
+    with conn() as c:
+        if allowed:
+            sets = ", ".join(f"{k}=%s" for k in allowed)
+            _x(c, f"UPDATE staff SET {sets} WHERE user_id=%s", (*allowed.values(), user_id))
+        return _x(c, "SELECT 1 FROM staff WHERE user_id=%s", (user_id,)).fetchone() is not None
+
+
+def delete_staff(user_id: str) -> None:
+    with conn() as c:
+        _x(c, "DELETE FROM staff WHERE user_id=%s", (user_id,))
+
+
+def count_admins() -> int:
+    with conn() as c:
+        r = _x(c, "SELECT count(*) AS n FROM staff WHERE role='admin'").fetchone()
+        return int(dict(r)["n"])
+
+
 # ---------- incidents ----------
 def _find_match(c, category, lat, lng):
     if USE_PG:
