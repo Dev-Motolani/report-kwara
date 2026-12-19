@@ -486,9 +486,16 @@ async function showDetail(id, fly = true) {
           ${['NEW','ACKNOWLEDGED'].includes(a.status) ? `<button onclick="setAssignment(${a.id},'IN_PROGRESS')">Start work</button>` : ''}
           ${a.status!=='RESOLVED' ? `<button class="ok" onclick="setAssignment(${a.id},'RESOLVED')">Resolved</button>` : `<button class="ghost" onclick="setAssignment(${a.id},'IN_PROGRESS')">Reopen</button>`}
           ${a.status!=='REJECTED' ? `<button class="ghost" onclick="rejectAssignment(${a.id})">Not our department</button>` : ''}
-        </div></div>` : '';
+        </div><div class="muted" style="margin-top:6px">📩 The people who reported this get a text in their language when you acknowledge, start work or resolve.</div></div>` : '';
     if (others.length) body += `<h4>Also working on this</h4><div class="box">${others.map(x => `<div>${esc(x.department_name)} ${stBadge(x.status)}</div>`).join('')}</div>`;
   }
+  const deptName = id => (departments.find(x => x.id === id) || {}).name || id;
+  const TOLD = {ack: k => `${deptName(k)} is responding`, working: k => `${deptName(k)} has started work`,
+                delay: () => 'Nobody acknowledged yet: help is still being arranged (call 112 if in danger)',
+                resolved: () => 'Resolved, thank you', closed: () => 'Report closed'};
+  const told = d.caller_updates || [];
+  body += `<h4>Caller kept informed</h4><div class="box">${told.length ? told.map(u => `<div>📩 ${esc((TOLD[u.kind] || (() => u.kind))(u.dept_key))} <span class="muted">· ${ago(u.created_at)}</span></div>`).join('')
+    : '<div class="muted">Only the first reply so far. Callers are texted as departments acknowledge, start work and resolve. They can also text STATUS.</div>'}<div class="muted" style="margin-top:4px">Reference given to callers: KW-${d.id}</div></div>`;
   $('detail').style.display = 'block';
   $('detail').innerHTML = `
     <div style="display:flex;justify-content:space-between;gap:8px"><h3>${ICON[d.category]||''} #${d.id} ${esc(d.summary)}</h3><button class="ghost" onclick="closeDetail()" aria-label="Close">✕</button></div>

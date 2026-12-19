@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 from . import auth, channels, db, geocode, staff as staff_admin  # noqa: E402
 from .kwara import locate  # noqa: E402
-from . import demo, voice  # noqa: E402
+from . import demo, updates, voice  # noqa: E402
 from .triage import clean_assignments, triage, triage_audio  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -378,6 +378,11 @@ async def run_escalations() -> list[dict]:
                 else:
                     log.warning("No duty phone for %s; escalation of assignment %s is dashboard-only",
                                 a["department_id"], a["id"])
+                if level == 2:  # nobody has picked it up: the caller should not be left wondering
+                    try:
+                        await updates.notify(a["incident_id"], "delay")
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("Caller delay update failed: %s", type(e).__name__)
                 sent.append({"assignment_id": a["id"], "incident_id": a["incident_id"], "department_id": a["department_id"],
                              "level": level, "recipients": len(to), "sms_ok": ok and bool(to)})
     return sent
@@ -493,7 +498,9 @@ def incidents(department: str | None = None, all: bool = False, staff: dict = De
 
 @app.get("/api/incidents/{inc_id}")
 def incident(inc_id: int, staff: dict = Depends(auth.require_staff)):
-    return _scope(_require_access(inc_id, staff), staff)
+    inc = _scope(_require_access(inc_id, staff), staff)
+    inc["caller_updates"] = db.list_caller_updates(inc_id)  # what the people who reported it have been told
+    return inc
 
 
 class AssignmentUpdate(BaseModel):
@@ -501,9 +508,32 @@ class AssignmentUpdate(BaseModel):
     note: str | None = Field(default=None, max_length=1000)
 
 
+CALLER_UPDATE = {"ACKNOWLEDGED": "ack", "IN_PROGRESS": "working"}
+
+
+async def _tell_callers(inc: dict, kind: str | None = None, dept: dict | None = None):
+    """Keep the people who reported it informed. Never lets a failed message break the staff action."""
+    try:
+        if inc["status"] == "RESOLVED":
+            await updates.notify(inc["id"], "resolved")
+        elif inc["status"] == "DISMISSED":
+            await updates.notify(inc["id"], "closed")
+        elif kind and dept:
+            await updates.notify(inc["id"], kind, dept["department_id"], dept["department_name"])
+    except Exception as e:  # noqa: BLE001
+        log.warning("Caller update for incident #%s failed: %s", inc["id"], type(e).__name__)
+
+
 @app.post("/api/assignments/{assignment_id}/status")
-def update_assignment(assignment_id: int, body: AssignmentUpdate, staff: dict = Depends(auth.require_staff)):
-    """A department updates its own part of an incident. REJECTED = 'not ours', which flags it for re-routing."""
+async def update_assignment(assignment_id: int, body: AssignmentUpdate, staff: dict = Depends(auth.require_staff)):
+    """A department updates its own part of an incident. REJECTED = 'not ours', which flags it for re-routing.
+    The people who reported it are told when an agency acknowledges, starts work, or it is resolved."""
+    inc = await asyncio.to_thread(_update_assignment, assignment_id, body, staff)
+    await _tell_callers(inc, CALLER_UPDATE.get(body.status), await asyncio.to_thread(db.get_assignment, assignment_id))
+    return inc
+
+
+def _update_assignment(assignment_id: int, body: AssignmentUpdate, staff: dict):
     a = db.get_assignment(assignment_id)
     if not a or (staff["role"] != "admin" and a["department_id"] != staff["department_id"]):
         raise HTTPException(404, "Assignment not found")
@@ -531,12 +561,25 @@ def assign(inc_id: int, body: NewAssignment, staff: dict = Depends(auth.require_
 
 
 @app.post("/api/incidents/{inc_id}/status")
-def incident_status(inc_id: int, status: Literal["OPEN", "RESOLVED", "DISMISSED"],
-                    staff: dict = Depends(auth.require_admin)):
-    """Command centre: close, dismiss (prank/duplicate) or reopen a whole incident."""
-    _require_access(inc_id, staff)
-    db.set_incident_status(inc_id, status)
-    return _scope(db.get_incident(inc_id), staff)
+async def incident_status(inc_id: int, status: Literal["OPEN", "RESOLVED", "DISMISSED"],
+                          staff: dict = Depends(auth.require_admin)):
+    """Command centre: close, dismiss (prank/duplicate) or reopen a whole incident. Callers are told it closed."""
+    def change():
+        _require_access(inc_id, staff)
+        db.set_incident_status(inc_id, status)
+        return _scope(db.get_incident(inc_id), staff)
+    inc = await asyncio.to_thread(change)
+    await _tell_callers(inc)
+    return inc
+
+
+def _first_reply(ticket: dict, incident_id: int) -> str:
+    """The reply in the caller's language, plus their reference and how to ask for updates (not for unclear
+    reports, which ask the caller to try again instead)."""
+    reply = ticket["citizen_reply_audio_script"]
+    if ticket.get("category") == "SPAM_UNCLEAR":
+        return reply[:480]
+    return updates.with_ref(reply, incident_id, ticket.get("detected_language"))
 
 
 # ---------- Twilio: voice calls and SMS on the one public number ----------
@@ -650,7 +693,7 @@ async def voice_status(request: Request):
     rid = await asyncio.to_thread(db.report_id_for_call, form["CallSid"])
     r = rid and await asyncio.to_thread(db.get_report, rid)
     if r and r["caller"]:
-        await channels.send_sms([r["caller"]], r["ticket"]["citizen_reply_audio_script"][:480])
+        await channels.send_sms([r["caller"]], _first_reply(r["ticket"], r["incident_id"]))
     return Response(status_code=204)
 
 
@@ -662,9 +705,13 @@ async def sms_incoming(request: Request):
     body, sender = (form.get("Body") or "").strip(), form.get("From", "")
     if not body:
         return twiml("")
+    asked, inc_id = updates.is_status_request(body)
+    if asked:  # "STATUS" or "KW-12": where is my report? (never treated as a new report)
+        reply = await asyncio.to_thread(updates.status_reply, sender, inc_id)
+        return twiml(f"<Message>{xml_escape(reply[:480])}</Message>")
     try:
         res = await process_report(body[:4000], "sms", sender, timeout_ms=IN_CALL_AI_MS)
-        reply = res["ticket"]["citizen_reply_audio_script"]
+        reply = _first_reply(res["ticket"], res["incident"]["id"])
     except Exception:
         log.exception("SMS report failed")
         reply = "Report Kwara: we received your message. If you are in danger, call 112."
@@ -715,13 +762,17 @@ async def _process_wa(m: dict):
             departments = await asyncio.to_thread(db.list_departments)
             text, ticket, engine = await asyncio.to_thread(triage_audio, audio, mime, departments)
             res = await process_report(text, "whatsapp", sender, ticket=ticket, engine=engine, departments=departments)
-            await channels.whatsapp_reply(sender, res["ticket"]["citizen_reply_audio_script"])
+            await channels.whatsapp_reply(sender, _first_reply(res["ticket"], res["incident"]["id"]))
             return
         else:
             return
         if text:
+            asked, inc_id = updates.is_status_request(text)
+            if asked:
+                await channels.whatsapp_reply(sender, await asyncio.to_thread(updates.status_reply, sender, inc_id))
+                return
             res = await process_report(text, "whatsapp", sender)
-            await channels.whatsapp_reply(sender, res["ticket"]["citizen_reply_audio_script"])
+            await channels.whatsapp_reply(sender, _first_reply(res["ticket"], res["incident"]["id"]))
     except Exception:
         log.exception("WhatsApp processing failed")
 

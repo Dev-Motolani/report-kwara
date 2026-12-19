@@ -38,6 +38,7 @@ def fake_audio(audio, mime, departments, timeout_ms=None):
     text = "Iná ń jó ní ọjà Ipata, Ilorin. Fire at Ipata market, people trapped"
     t = triage.rule_triage(text, departments)
     t.citizen_reply_audio_script = "A ti gbọ́. Àwọn panápaná ń bọ̀. Ẹ jìnnà sí iná náà."
+    t.detected_language = "Yoruba"
     t.specific_landmark = "Ipata market"
     return text, t, "gemini"
 M.triage_audio = fake_audio
@@ -136,6 +137,41 @@ check("fire cannot change another department's task", c.post(f"/api/assignments/
 check("only command centre can reset to NEW", c.post(f"/api/assignments/{my_a['id']}/status", json={"status": "NEW"}).status_code == 403)
 check("duty phones hidden from departments", all("alert_phone" not in x for x in c.get("/api/departments").json()))
 M.app.dependency_overrides.clear()
+
+print("--- caller updates ---")
+from app import updates
+fire_inc = c.get(f"/api/incidents/{inc['id']}").json()
+to_caller1 = [m for to, m in sms_out if to == ["+2348030000001"]]
+check("caller told help is still being arranged when nobody acknowledges", any(f"KW-{inc['id']}" in m and "112" in m for m in to_caller1),
+      str(to_caller1))
+check("caller told in Yoruba (language of their call)", any("ewu" in m for m in to_caller1), str(to_caller1))
+check("caller told when the Fire Service acknowledged", any("Fire" in m and "gba iroyin" in m for m in to_caller1), str(to_caller1))
+check("second caller (SMS, English) told too", any(to == ["+2348030000003"] and "Fire Service has received" in m for to, m in sms_out),
+      str([x for x in sms_out if x[0] == ["+2348030000003"]]))
+n = len(sms_out)
+fa = next(a for a in fire_inc["assignments"] if a["department_id"] == "fire")
+c.post(f"/api/assignments/{fa['id']}/status", json={"status": "ACKNOWLEDGED"})
+check("the same update is never sent twice", len(sms_out) == n, str(sms_out[n:]))
+c.post(f"/api/assignments/{fa['id']}/status", json={"status": "IN_PROGRESS", "note": "Officer Bello en route, gate code 1234"})
+new = sms_out[n:]
+check("caller told work has started", any("bere ise" in m for to, m in new), str(new))
+check("staff notes never reach the caller", not any("Bello" in m or "1234" in m for to, m in sms_out))
+count = len(c.get("/api/incidents").json())
+r = tw("/sms/incoming", {"From": "+2348030000003", "Body": "STATUS"})
+check("STATUS answered with the latest state", "<Message>" in r.text and f"KW-{inc['id']}" in r.text and "started work" in r.text, r.text)
+check("STATUS is not filed as a new report", len(c.get("/api/incidents").json()) == count)
+r = tw("/sms/incoming", {"From": "+2348030000003", "Body": f"kw-{sec[0]['id']}"})
+check("a caller cannot look up someone else's report", "found no report" in r.text, r.text)
+r = tw("/sms/incoming", {"From": "+2348039999999", "Body": "status"})
+check("unknown number gets how-to-report", "found no report" in r.text, r.text)
+r = tw("/sms/incoming", {"From": "+2348030000005", "Body": "Pipe burst flooding the road at Challenge roundabout Ilorin"})
+check("first SMS reply carries the reference and STATUS hint", re.search(r"KW-\d+.*STATUS", r.text) is not None, r.text)
+check("a long message mentioning status is still a report", not updates.is_status_request("What is the status of the fire at Ipata market, still burning")[0])
+for a in c.get(f"/api/incidents/{inc['id']}").json()["assignments"]:
+    c.post(f"/api/assignments/{a['id']}/status", json={"status": "RESOLVED"})
+check("callers told when the incident is resolved", any(to == ["+2348030000003"] and "resolved" in m for to, m in sms_out[n:]))
+r = tw("/sms/incoming", {"From": "+2348030000003", "Body": "Status"})
+check("STATUS after resolution says resolved", "resolved" in r.text, r.text)
 
 print("--- cron ---")
 check("cron without secret refused", c.post("/api/cron/escalate").status_code == 401)

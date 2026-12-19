@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -146,6 +147,12 @@ CREATE TABLE IF NOT EXISTS incident_assignments (
 CREATE TABLE IF NOT EXISTS staff (
     user_id TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'agent',
     department_id TEXT REFERENCES departments(id), email TEXT, phone TEXT, created_at REAL
+);
+CREATE TABLE IF NOT EXISTS caller_updates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+    dept_key TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, created_at REAL,
+    UNIQUE (incident_id, dept_key, kind)
 );
 CREATE TABLE IF NOT EXISTS demo_calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT, run_at REAL NOT NULL, label TEXT, language TEXT, channel TEXT,
@@ -482,6 +489,65 @@ def department_has_incident(department_id: str, inc_id: int) -> bool:
     with conn() as c:
         return _x(c, "SELECT 1 FROM incident_assignments WHERE incident_id=%s AND department_id=%s",
                   (inc_id, department_id)).fetchone() is not None
+
+
+# ---------- caller updates ----------
+def claim_caller_update(incident_id: int, dept_key: str, kind: str, cap: int | None) -> bool:
+    """Record that callers are being told `kind` (once per incident, department and kind). False if it was
+    already sent, or if `cap` progress updates have gone out for this incident already."""
+    with conn() as c:
+        if cap is not None:
+            n = _x(c, "SELECT count(*) AS n FROM caller_updates WHERE incident_id=%s", (incident_id,)).fetchone()["n"]
+            if n >= cap:
+                return False
+        r = _x(c, """INSERT INTO caller_updates (incident_id, dept_key, kind, created_at) VALUES (%s,%s,%s,now())
+                     ON CONFLICT (incident_id, dept_key, kind) DO NOTHING RETURNING id""",
+               (incident_id, dept_key or "", kind)).fetchone()
+        return r is not None
+
+
+def list_caller_updates(incident_id: int) -> list[dict]:
+    with conn() as c:
+        return [_row(r) for r in _x(c, """SELECT dept_key, kind, created_at FROM caller_updates
+                                          WHERE incident_id=%s ORDER BY id""", (incident_id,)).fetchall()]
+
+
+PHONE_LIKE = re.compile(r"^\+?\d{7,15}$")
+
+
+def incident_callers(incident_id: int) -> list[dict]:
+    """Everyone who reported this incident from a real phone or WhatsApp number, with their latest language."""
+    with conn() as c:
+        rows = _x(c, """SELECT channel, caller, ticket_json FROM reports WHERE incident_id=%s ORDER BY id""",
+                  (incident_id,)).fetchall()
+    out: dict[str, dict] = {}
+    for r in rows:
+        caller = (r["caller"] or "").strip()
+        if r["channel"] not in ("voice", "sms", "whatsapp") or not PHONE_LIKE.match(caller):
+            continue
+        t = r["ticket_json"]
+        t = t if isinstance(t, dict) else json.loads(t or "{}")
+        out[caller] = {"channel": r["channel"], "caller": caller, "language": t.get("detected_language")}
+    return list(out.values())
+
+
+def caller_incident(caller: str, incident_id: int | None = None) -> dict | None:
+    """The incident this number reported (that one, or its latest), and the language it last spoke."""
+    if not (caller or "").strip():
+        return None
+    with conn() as c:
+        if incident_id is None:
+            r = _x(c, "SELECT incident_id, ticket_json FROM reports WHERE caller=%s ORDER BY id DESC LIMIT 1",
+                   (caller,)).fetchone()
+        else:
+            r = _x(c, """SELECT incident_id, ticket_json FROM reports WHERE caller=%s AND incident_id=%s
+                         ORDER BY id DESC LIMIT 1""", (caller, incident_id)).fetchone()
+    if not r or r["incident_id"] is None:
+        return None
+    t = r["ticket_json"]
+    t = t if isinstance(t, dict) else json.loads(t or "{}")
+    inc = get_incident(r["incident_id"], with_reports=False)
+    return {"incident": inc, "language": t.get("detected_language")} if inc else None
 
 
 # ---------- escalation ----------

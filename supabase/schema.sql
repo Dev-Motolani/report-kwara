@@ -170,3 +170,17 @@ create index if not exists demo_calls_due_idx on public.demo_calls (run_at) wher
 create index if not exists demo_calls_incident_idx on public.demo_calls (incident_id);
 alter table public.demo_calls enable row level security;
 revoke all on public.demo_calls from anon, authenticated;
+
+-- Updates sent to the people who reported an incident (agency acknowledged / started / resolved / closed / delay).
+-- One row per incident, department and kind, so each message goes out once. Server-only, like reports.
+create table if not exists public.caller_updates (
+  id bigint generated always as identity primary key,
+  incident_id bigint not null references public.incidents(id) on delete cascade,
+  dept_key text not null default '',
+  kind text not null,
+  created_at timestamptz not null default now(),
+  unique (incident_id, dept_key, kind)
+);
+alter table public.caller_updates enable row level security;
+revoke all on public.caller_updates from anon, authenticated;
+create index if not exists reports_caller_idx on public.reports (caller, id desc);
