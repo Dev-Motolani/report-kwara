@@ -89,9 +89,34 @@
   .qrow .what { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .dq-PENDING { background:#334155; } .dq-RUNNING { background:#1d4ed8; animation:pulse 1.2s infinite; }
   .dq-DONE { background:#15803d; } .dq-FAILED { background:#b91c1c; } .dq-CANCELLED { background:#52525b; }
+  /* Profile menu, far right of the header */
+  .profile { position:relative; margin-left:4px; }
+  .avatar { width:34px; height:34px; border-radius:50%; padding:0; display:inline-flex; align-items:center; justify-content:center;
+            background:#1f6feb; color:white; font-weight:700; font-size:14px; border:2px solid var(--line); text-transform:uppercase; }
+  .avatar:hover, .avatar[aria-expanded=true] { border-color:#58a6ff; }
+  .avatar.big { width:40px; height:40px; flex:none; font-size:16px; }
+  .menu { position:absolute; right:0; top:calc(100% + 8px); width:260px; background:var(--panel); border:1px solid var(--line);
+          border-radius:10px; box-shadow:0 10px 30px #0009; z-index:2500; overflow:hidden; }
+  .menu[hidden] { display:none; }
+  .menu-head { display:flex; gap:10px; align-items:center; padding:12px; border-bottom:1px solid var(--line); }
+  .menu-email { font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .menu-item { display:block; width:100%; text-align:left; background:none; color:var(--text); border-radius:0; padding:10px 12px; }
+  .menu-item:hover { background:#1b2836; }
+  /* What the AI did with a report submitted here */
+  .result { margin-top:8px; border:1px solid var(--line); border-left:4px solid var(--ok); border-radius:8px; padding:10px; background:var(--bg); font-size:13px; }
+  .result.CRITICAL { border-left-color:var(--crit); } .result.HIGH { border-left-color:var(--high); } .result.MODERATE { border-left-color:var(--mod); }
+  .result.err { border-left-color:var(--crit); }
+  .result h5 { margin:0 0 6px; font-size:14px; }
+  .result ul { margin:4px 0; padding-left:18px; } .result li { margin:3px 0; }
+  .result .reply { margin-top:6px; padding:6px 8px; border-radius:6px; background:#1b2836; font-style:italic; }
+  .spin { display:inline-block; width:12px; height:12px; border:2px solid #fff6; border-top-color:#fff; border-radius:50%; animation:spin .8s linear infinite; vertical-align:-2px; margin-right:6px; }
+  @keyframes spin { to { transform:rotate(360deg); } }
   .linkbtn { background:none; border:0; color:#58a6ff; padding:0; cursor:pointer; font-size:12px; }
   #toast { position:fixed; top:64px; left:50%; transform:translateX(-50%); background:var(--crit); color:white; padding:10px 18px; border-radius:8px; font-weight:600; display:none; z-index:2000; max-width:calc(100vw - 32px); }
   .admin-only { display:none; } body.admin .admin-only { display:revert; } body.admin .sim.admin-only { display:block; }
+  /* When the header wraps, keep the profile icon in the top-right corner instead of wherever the wrap puts it */
+  header { position:relative; }
+  @media (max-width: 1100px) { header:has(#who:not([hidden])) { padding-right:62px; } .profile { position:absolute; top:10px; right:16px; margin:0; } }
   @media (max-width: 800px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows: 40vh minmax(0,1fr); } aside { border-left:0; } }
 </style>
 </head>
@@ -104,7 +129,14 @@
   <button class="ghost" id="alertBtn" title="Sound and desktop notification when critical work arrives">🔔 Turn on alerts</button>
   <button class="ghost admin-only" id="demoBtn" title="Schedule scripted callers for a pitch or rehearsal">🎬 Demo</button>
   <button class="ghost admin-only" id="deptBtn">Departments</button>
-  <span id="who" style="font-size:12px;color:var(--muted);display:none"><span id="whoEmail"></span> · <a href="#" id="signout" style="color:var(--muted)">Sign out</a></span>
+  <div id="who" class="profile" hidden>
+    <button id="profileBtn" class="avatar" aria-haspopup="menu" aria-expanded="false" aria-controls="profileMenu" title="Your account"></button>
+    <div id="profileMenu" class="menu" role="menu" hidden>
+      <div class="menu-head"><div class="avatar big" id="profileAvatar" aria-hidden="true"></div>
+        <div style="min-width:0"><div id="whoEmail" class="menu-email"></div><div id="whoRole" class="muted"></div></div></div>
+      <button class="menu-item" id="signout" role="menuitem">↪ Sign out</button>
+    </div>
+  </div>
 </header>
 
 <div id="login" class="overlay" hidden>
@@ -189,6 +221,7 @@
         <button id="send">Submit report</button>
         <button class="ghost" id="burst" title="Sends 5 calls about the same crash to show deduplication">Demo: 5 callers</button>
       </div>
+      <div id="result" role="status" aria-live="polite"></div>
     </div>
     <div class="filters">
       <select id="fDept" class="admin-only"><option value="">All departments</option></select>
@@ -368,6 +401,7 @@ async function showDetail(id, fly = true) {
   if (fly) map.flyTo([d.lat, d.lng], 12);
   const reports = `<h4>${d.reports.length} report(s)</h4>` + d.reports.map(r => `<div class="box"><div class="muted">${esc(r.channel)} · ${esc(r.caller)||'anonymous'} · ${esc(r.ticket.detected_language)} · ${ago(r.created_at)} · ${r.engine === 'unprocessed' ? '<b style="color:var(--crit)">not processed: listen</b>' : esc(r.engine)}</div>
       <div>“${esc(r.transcript)}”</div><div class="muted">English: ${esc(r.ticket.english_translation)}</div>
+      ${r.ticket.citizen_reply_audio_script ? `<div class="muted" style="margin-top:4px">Told the caller: “${esc(r.ticket.citizen_reply_audio_script)}”</div>` : ''}
       ${r.has_recording ? `<div class="row"><button class="ghost" onclick="listen(${r.id}, this)">▶ Listen to the call</button></div>` : ''}</div>`).join('');
   let body = '';
   if (isAdmin()) {
@@ -446,22 +480,66 @@ async function setIncident(incId, status) {
 }
 
 // ---------- command centre: intake + departments ----------
-async function submit(text, caller='') {
+const CAT_LABEL = { SECURITY:'Security', ACCIDENT_MEDICAL:'Accident / medical', INFRASTRUCTURE:'Infrastructure', SPAM_UNCLEAR:'Unclear / prank' };
+const deptName = id => (departments.find(x => x.id === id) || {}).name || id;
+// Show what the system did with a report: the AI's reading, who was notified, and what the caller was told.
+function showResult(d) {
+  const i = d.incident, t = d.ticket || {};
+  const tasks = (i.assignments || []).filter(a => !d.is_new ? (d.added_departments || []).includes(a.department_id) : true);
+  const head = i.status === 'DISMISSED' || t.category === 'SPAM_UNCLEAR' && !i.assignments.length
+    ? `❔ Logged as #${i.id}, but no department was notified`
+    : d.is_new ? `✅ New incident #${i.id} created` : `🔗 Added to incident #${i.id} (now ${i.report_count} reports of the same thing)`;
+  const sent = d.is_new || tasks.length
+    ? (tasks.length ? `<b>Notified ${tasks.length} department${tasks.length > 1 ? 's' : ''}:</b><ul>${tasks.map(a =>
+        `<li><b>${esc(a.department_name || deptName(a.department_id))}</b> ${sevBadge(a.severity)}<br><span class="muted">${esc(a.action_required)}</span></li>`).join('')}</ul>`
+       : `<div style="color:var(--route)"><b>No department chosen.</b> Open it and route it yourself.</div>`)
+    : `<div class="muted">The departments already on it now see the extra report: ${i.assignments.map(a => esc(a.department_name)).join(', ') || 'none'}.</div>`;
+  $('result').innerHTML = `<div class="result ${esc(i.urgency)}">
+    <h5>${head}</h5>
+    <div class="muted">${ICON[i.category] || ''} ${esc(CAT_LABEL[t.category] || t.category || i.category)} · ${esc(t.urgency || i.urgency)} · 📍 ${esc(i.landmark)}, ${esc(i.lga)} · 🗣️ ${esc(t.detected_language || '?')}</div>
+    <div style="margin:6px 0">${esc(i.summary)}</div>
+    ${sent}
+    ${t.citizen_reply_audio_script ? `<div class="muted" style="margin-top:6px">Reply to the caller${d.engine === 'gemini' ? ', spoken and sent by SMS in their language' : ''}:</div><div class="reply">“${esc(t.citizen_reply_audio_script)}”</div>` : ''}
+    ${d.engine && d.engine !== 'gemini' ? `<div class="muted" style="color:var(--high);margin-top:6px">⚠️ The AI was unavailable, so keyword rules routed this. Check it.</div>` : ''}
+    <div class="row"><button onclick="showDetail(${i.id})">Open incident</button><button class="ghost" onclick="$('result').innerHTML=''">Dismiss</button></div>
+  </div>`;
+}
+async function submit(text, caller='', quiet=false) {
   let r;
   try { r = await api('/api/report', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({transcript:text, channel:'web-demo', caller})}); }
-  catch (e) { if (!/unauthorized|forbidden/.test(e.message)) alert('Error: ' + e.message); return; }
+  catch (e) {
+    if (!/unauthorized|forbidden/.test(e.message)) $('result').innerHTML = `<div class="result err"><b>The report was not saved.</b> <span class="muted">${esc(e.message)}</span></div>`;
+    return null;
+  }
   const d = await r.json(); upsert(d.incident, d.is_new); render(d.incident.id);
+  if (!quiet) { showResult(d); map.flyTo([d.incident.lat, d.incident.lng], 12); }
+  return d;
 }
-$('send').onclick = async () => { const t = $('tx').value.trim(); if (!t) return; $('send').disabled = true; await submit(t); $('send').disabled = false; $('tx').value=''; };
+function busy(btn, label) { btn.dataset.label = btn.dataset.label || btn.textContent; btn.disabled = true; btn.innerHTML = `<span class="spin"></span>${label}`; }
+function idle(btn) { btn.disabled = false; btn.textContent = btn.dataset.label; }
+$('send').onclick = async () => {
+  const t = $('tx').value.trim(); if (!t) { $('tx').focus(); return; }
+  busy($('send'), 'AI is reading the report…');
+  $('result').innerHTML = '<div class="result"><span class="muted">Understanding the language, deciding urgency and choosing departments. This takes a few seconds…</span></div>';
+  const d = await submit(t); idle($('send'));
+  if (d) $('tx').value = '';
+};
 $('burst').onclick = async () => {
-  $('burst').disabled = true;
+  busy($('burst'), 'Sending 5 callers…');
   const calls = ["Accident for Jebba bridge, trailer don hit bus, plenty people wound",
     "Moto ti dani ni Jebba, bus ati trailer, e jowo e wa ni kiakia",
     "There's a crash on Jebba bridge, a bus and a lorry, people are trapped",
     "Jebba accident oo, blood everywhere, abeg send ambulance",
     "Hatsari a gadar Jebba, mutane sun ji rauni"];
-  for (const [i,c] of calls.entries()) await submit(c, `+23480000000${i}`);
-  $('burst').disabled = false;
+  let first = null, last = null;
+  for (const [i,c] of calls.entries()) {
+    $('result').innerHTML = `<div class="result"><span class="spin"></span><span class="muted">Caller ${i + 1} of 5…</span></div>`;
+    last = await submit(c, `+23480000000${i}`, true) || last; first = first || last;
+  }
+  idle($('burst'));
+  if (last) { showResult(last); $('result').querySelector('h5').insertAdjacentHTML('afterend',
+    `<div class="muted">5 people called about the same crash; they were merged into ${new Set([first.incident.id, last.incident.id]).size === 1 ? 'one incident' : 'these incidents'} instead of 5.</div>`);
+    map.flyTo([last.incident.lat, last.incident.lng], 12); }
 };
 
 function renderDepts() {
@@ -609,7 +687,7 @@ async function api(path, opts = {}) {
 
 function showLogin(msg = '') {
   stop();
-  $('login').hidden = false; $('loginErr').textContent = msg; $('who').style.display = 'none';
+  $('login').hidden = false; $('loginErr').textContent = msg; $('who').hidden = true;
 }
 
 $('loginForm').onsubmit = async e => {
@@ -640,6 +718,12 @@ $('setpwForm').onsubmit = async e => {
   $('setpw').hidden = true; history.replaceState(null, '', location.pathname); start();
 };
 $('signout').onclick = async e => { e.preventDefault(); if (sb) await sb.auth.signOut(); location.reload(); };
+function toggleMenu(open = $('profileMenu').hidden) {
+  $('profileMenu').hidden = !open; $('profileBtn').setAttribute('aria-expanded', String(open));
+}
+$('profileBtn').onclick = e => { e.stopPropagation(); toggleMenu(); };
+document.addEventListener('click', e => { if (!e.target.closest('#who')) toggleMenu(false); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('profileMenu').hidden) { toggleMenu(false); $('profileBtn').focus(); } });
 
 function loadScript(src) {
   return new Promise((ok, fail) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = fail; document.head.appendChild(s); });
@@ -668,7 +752,11 @@ async function start() {
   try { await refresh(); } catch { started = false; return; }
   $('login').hidden = true;
   if (sb) {
-    $('whoEmail').textContent = me.email || ''; $('who').style.display = '';
+    const initial = (me.email || '?').trim()[0];
+    $('profileBtn').textContent = $('profileAvatar').textContent = initial;
+    $('whoEmail').textContent = me.email || ''; $('whoEmail').title = me.email || '';
+    $('whoRole').textContent = isAdmin() ? 'Command centre (admin)' : (me.department_name || 'Department staff');
+    $('who').hidden = false;
     // RLS sends each department only its own assignment changes; the API is then asked for the details.
     sb.channel('work')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'incident_assignments' }, refreshSoon)
